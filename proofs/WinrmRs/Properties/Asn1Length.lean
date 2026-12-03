@@ -158,10 +158,38 @@ theorem asn1.decode_length.spec (data : Slice Std.U8) :
             grind
           · rename_i p1 _
             obtain ⟨len_bytes, after⟩ := p1
-            simp only [core.slice.Slice.iter]
-            let* ⟨ len, len_post ⟩ ← asn1.decode_length.fold.spec
-            · simp_all
-            simp_all [Spec.decodeLength]
+            have hlen_le : len_bytes.val.length ≤ 3 := by simp_all
+            let* ⟨ o2, o2_post ⟩ ← split_first.spec
+            spec_split
+            · let* ⟨ s ⟩ ← string_from.spec
+              have htake_map : (rest.val.map (·.val)).take (first.val % 128) = [] := by
+                simp_all
+              simp_all [Spec.decodeLength]
+              grind
+            · rename_i p2 _
+              obtain ⟨first_len_byte, tl_len⟩ := p2
+              have htake : rest.val.take (first.val % 128) = first_len_byte :: tl_len.val := by
+                simp_all
+              have htake_map :
+                  (rest.val.map (·.val)).take (first.val % 128) =
+                    first_len_byte.val :: tl_len.val.map (·.val) := by
+                rw [← List.map_take, htake]
+                rfl
+              simp only [step_simps]
+              spec_split
+              · let* ⟨ s ⟩ ← string_from.spec
+                simp_all [Spec.decodeLength]
+              · simp only [core.slice.Slice.iter]
+                let* ⟨ len, len_post ⟩ ← asn1.decode_length.fold.spec
+                spec_split
+                · let* ⟨ s ⟩ ← string_from.spec
+                  simp_all [Spec.decodeLength]
+                · have hnz : first_len_byte.val ≠ 0 := by
+                    intro h0
+                    have : first_len_byte = 0#u8 := UScalar.eq_of_val_eq (by simpa using h0)
+                    simp_all
+                  simp_all [Spec.decodeLength]
+                  grind
         · let* ⟨ s ⟩ ← string_from.spec
           simp_all [Spec.decodeLength]
           grind
@@ -175,7 +203,7 @@ and the bytes that followed it. -/
 theorem Spec.decode_der (n : Nat) (rest : List Nat) (h : n < 2 ^ 24) :
     Spec.decodeLength (Spec.derLength n ++ rest) = some (n, rest) := by
   unfold Spec.derLength
-  split_ifs <;> simp [Spec.decodeLength, Spec.beValueFrom] <;> omega
+  split_ifs <;> simp [Spec.decodeLength, Spec.beValueFrom] <;> simp_all <;> omega
 
 /-- From 2^24 up, the DER encoding of a length is refused. -/
 theorem Spec.decode_der_refused (n : Nat) (rest : List Nat) (h : 2 ^ 24 ≤ n) :
@@ -211,17 +239,21 @@ theorem Spec.decodeLength_consumed (l : List Nat) (n : Nat) (rest : List Nat)
       exact ⟨1, by simp, by simp, by simp, by simp, fun _ => by omega⟩
     · split at h
       · rename_i hk
-        simp only [Option.some.injEq, Prod.mk.injEq] at h
-        obtain ⟨rfl, rfl⟩ := h
-        refine ⟨first % 128 + 1, by omega, by omega, by simp; omega, by simp, ?_⟩
-        intro hb
-        have hlt := Spec.beValueFrom_lt (tl.take (first % 128))
-          (fun b hb' => hb b (by simp [List.mem_of_mem_take hb'])) 0 0 (by simp)
-        have hlen : (tl.take (first % 128)).length ≤ 3 := by simp; omega
-        calc Spec.beValueFrom 0 (tl.take (first % 128))
-            < 256 ^ (0 + (tl.take (first % 128)).length) := hlt
-          _ ≤ 256 ^ 3 := Nat.pow_le_pow_right (by decide) (by omega)
-          _ = 2 ^ 24 := by norm_num
+        split at h
+        · simp at h
+        · split at h
+          · simp at h
+          · simp only [Option.some.injEq, Prod.mk.injEq] at h
+            obtain ⟨rfl, rfl⟩ := h
+            refine ⟨first % 128 + 1, by omega, by omega, by simp; omega, by simp, ?_⟩
+            intro hb
+            have hlt := Spec.beValueFrom_lt (tl.take (first % 128))
+              (fun b hb' => hb b (by simp [List.mem_of_mem_take hb'])) 0 0 (by simp)
+            have hlen : (tl.take (first % 128)).length ≤ 3 := by simp; omega
+            calc Spec.beValueFrom 0 (tl.take (first % 128))
+                < 256 ^ (0 + (tl.take (first % 128)).length) := hlt
+              _ ≤ 256 ^ 3 := Nat.pow_le_pow_right (by decide) (by omega)
+              _ = 2 ^ 24 := by norm_num
       · simp at h
 
 /-! ## The two functions together -/

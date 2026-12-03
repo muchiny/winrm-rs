@@ -417,15 +417,17 @@ fn decode_spnego_mech_list_mic_rejects_non_neg_token_resp() {
 
 #[test]
 fn decode_spnego_token_neg_token_init_missing_mech_token() {
-    // APPLICATION[0] wrapper, OID, then [0] SEQUENCE without [2] mechToken
-    let oid = encode_tlv(TAG_OID, &[0x2a, 0x86, 0x48]);
+    // APPLICATION[0] wrapper, SPNEGO OID, then [0] SEQUENCE without [2] mechToken
     let neg_token_init = encode_context_tag(0, &encode_sequence(&[]));
     let mut contents = Vec::new();
-    contents.extend_from_slice(&oid);
+    contents.extend_from_slice(SPNEGO_OID);
     contents.extend_from_slice(&neg_token_init);
     let app0 = encode_tlv(0x60, &contents);
     let err = decode_spnego_token(&app0).unwrap_err();
-    assert!(matches!(err, CredSspError::Asn1Decode(_)));
+    assert!(
+        matches!(&err, CredSspError::Asn1Decode(m) if m == "no mechToken in NegTokenInit"),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -477,16 +479,19 @@ fn read_tlv_rejects_length_exceeding_data() {
 }
 
 #[test]
-fn decode_ts_request_returns_default_version_when_absent() {
-    // SEQUENCE with [1] nego_token only — version defaults to 2.
+fn decode_ts_request_rejects_missing_version() {
+    // MS-CSSP §2.2.1: [0] version is mandatory. SEQUENCE with [1] nego_token
+    // only must be refused.
     let octet = encode_octet_string(b"NTLM");
     let inner = encode_sequence(&encode_context_tag(0, &octet));
     let nego_data = encode_sequence(&inner);
     let body = encode_context_tag(1, &nego_data);
     let req = encode_sequence(&body);
-    let parsed = decode_ts_request(&req).unwrap();
-    assert_eq!(parsed.version, 2);
-    assert!(parsed.nego_token.is_some());
+    let err = decode_ts_request(&req).unwrap_err();
+    assert!(
+        matches!(&err, CredSspError::Asn1Decode(m) if m.contains("missing mandatory [0] version")),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -555,7 +560,7 @@ fn extract_subject_public_key_bad_cert() {
 #[test]
 fn find_context_tag_not_found() {
     let data = encode_context_tag(0, &encode_integer_value(1));
-    assert!(find_context_tag(&data, 5).is_none());
+    assert_eq!(find_context_tag(&data, 5).unwrap(), None);
 }
 
 #[test]
@@ -735,4 +740,277 @@ fn extract_subject_public_key_reports_a_certificate_without_a_key() {
             "{err:?}"
         );
     }
+}
+
+#[test]
+fn decode_length_enforces_minimal_der() {
+    // Non-minimal long forms forbidden by ITU-T X.690 §10.1.
+    for bad in [
+        &[0x81, 0x00][..],
+        &[0x81, 0x05][..],
+        &[0x81, 0x7F][..],
+        &[0x82, 0x00, 0x00][..],
+        &[0x82, 0x00, 0x80][..],
+        &[0x82, 0x00, 0xFF][..],
+        &[0x83, 0x00, 0x00, 0x00][..],
+        &[0x83, 0x00, 0x01, 0x00][..],
+        &[0x83, 0x00, 0xFF, 0xFF][..],
+        &[0x84, 0x01, 0x00, 0x00, 0x00][..],
+    ] {
+        let err = decode_length(bad).unwrap_err();
+        assert!(
+            matches!(err, CredSspError::Asn1Decode(_)),
+            "{bad:02x?}: {err:?}"
+        );
+    }
+    // Exact minimal boundaries must be accepted.
+    for (wire, expected) in [
+        (&[0x00][..], 0usize),
+        (&[0x7F][..], 127),
+        (&[0x81, 0x80][..], 128),
+        (&[0x81, 0xFF][..], 255),
+        (&[0x82, 0x01, 0x00][..], 256),
+        (&[0x82, 0xFF, 0xFF][..], 65535),
+        (&[0x83, 0x01, 0x00, 0x00][..], 0x1_0000),
+        (&[0x83, 0xFF, 0xFF, 0xFF][..], 0xFF_FFFF),
+    ] {
+        assert_eq!(decode_length(wire).unwrap(), (expected, &[][..]));
+    }
+}
+
+#[test]
+fn decode_integer_enforces_strict_der() {
+    // Negative DER two's-complement integers (high bit set on first byte) are
+    // rejected for unsigned fields such as `[0] version`.
+    for neg in [
+        &[TAG_INTEGER, 1, 0x80][..],
+        &[TAG_INTEGER, 1, 0xFF][..],
+        &[TAG_INTEGER, 4, 0xC0, 0x00, 0x00, 0x6D][..],
+    ] {
+        assert!(
+            matches!(decode_integer(neg), Err(CredSspError::Asn1Decode(_))),
+            "negative {neg:02x?}"
+        );
+    }
+    // Redundant leading 0x00 (ITU-T X.690 §8.3.2: legal only when second byte >= 0x80).
+    for non_minimal in [
+        &[TAG_INTEGER, 2, 0x00, 0x00][..],
+        &[TAG_INTEGER, 2, 0x00, 0x01][..],
+        &[TAG_INTEGER, 2, 0x00, 0x7F][..],
+        &[TAG_INTEGER, 3, 0x00, 0x00, 0x80][..],
+    ] {
+        assert!(
+            matches!(
+                decode_integer(non_minimal),
+                Err(CredSspError::Asn1Decode(_))
+            ),
+            "non-minimal {non_minimal:02x?}"
+        );
+    }
+    // Sign-padded 6-byte integer with 5 magnitude bytes still overflows u32.
+    let sign_padded_overflow = [TAG_INTEGER, 6, 0x00, 0x81, 0x02, 0x03, 0x04, 0x05];
+    assert!(decode_integer(&sign_padded_overflow).is_err());
+    // Trailing bytes after INTEGER TLV.
+    let trailing = [TAG_INTEGER, 1, 0x06, 0x00];
+    assert!(decode_integer(&trailing).is_err());
+}
+
+#[test]
+fn decode_error_code_accepts_signed_and_unsigned_ntstatus_and_enforces_minimal_der() {
+    for (wire, expected) in [
+        // Signed 4-byte negative DER INTEGER (Windows SCHANNEL/MSASN1 encoding of NTSTATUS).
+        (
+            &[TAG_INTEGER, 4, 0xC0, 0x00, 0x00, 0x6D][..],
+            0xC000_006Du32,
+        ),
+        (&[TAG_INTEGER, 4, 0x80, 0x09, 0x03, 0x0C][..], 0x8009_030C),
+        (&[TAG_INTEGER, 4, 0x80, 0x00, 0x00, 0x00][..], 0x8000_0000),
+        // Shorter minimal negative DER INTEGERs sign-extend properly.
+        (&[TAG_INTEGER, 1, 0xFF][..], 0xFFFF_FFFF),
+        (&[TAG_INTEGER, 1, 0x80][..], 0xFFFF_FF80),
+        (&[TAG_INTEGER, 2, 0xFF, 0x7F][..], 0xFFFF_FF7F),
+        // Unsigned sign-padded 5-byte DER INTEGER (e.g. `encode_integer_value`).
+        (
+            &[TAG_INTEGER, 5, 0x00, 0xC0, 0x00, 0x00, 0x6D][..],
+            0xC000_006D,
+        ),
+        (&[TAG_INTEGER, 1, 0x00][..], 0),
+    ] {
+        assert_eq!(decode_error_code(wire).unwrap(), expected, "{wire:02x?}");
+    }
+
+    // End-to-end TSRequest with Windows signed 4-byte NTSTATUS errorCode.
+    let mut contents = encode_context_tag(0, &encode_integer_value(6));
+    contents.extend_from_slice(&encode_context_tag(
+        4,
+        &[TAG_INTEGER, 4, 0xC0, 0x00, 0x00, 0x6D],
+    ));
+    let req = decode_ts_request(&encode_sequence(&contents)).unwrap();
+    assert_eq!(req.version, 6);
+    assert_eq!(req.error_code, Some(0xC000_006D));
+
+    // Reject non-minimal leading 0xFF / 0x00, oversized negative, empty, trailing bytes.
+    for bad in [
+        &[TAG_INTEGER, 0][..],
+        &[TAG_INTEGER, 2, 0xFF, 0xFF][..],
+        &[TAG_INTEGER, 2, 0xFF, 0x80][..],
+        &[TAG_INTEGER, 3, 0xFF, 0xFF, 0x7F][..],
+        &[TAG_INTEGER, 2, 0x00, 0x01][..],
+        &[TAG_INTEGER, 5, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF][..],
+        &[TAG_INTEGER, 5, 0x80, 0x00, 0x00, 0x00, 0x00][..],
+        &[TAG_INTEGER, 4, 0xC0, 0x00, 0x00, 0x6D, 0x00][..],
+    ] {
+        assert!(
+            matches!(decode_error_code(bad), Err(CredSspError::Asn1Decode(_))),
+            "bad errorCode {bad:02x?}"
+        );
+    }
+}
+
+#[test]
+fn decode_octet_string_rejects_trailing_bytes() {
+    let mut data = encode_octet_string(b"abc");
+    data.push(0x00);
+    assert!(decode_octet_string(&data).is_err());
+}
+
+#[test]
+fn find_context_tag_rejects_corrupt_tlv_and_duplicates() {
+    // Truncated TLV after a matching [0] must error, not silently succeed.
+    let mut corrupt_after = encode_context_tag(0, &encode_integer_value(6));
+    corrupt_after.extend_from_slice(&[0xA1, 0x10, 0x04]);
+    assert!(find_context_tag(&corrupt_after, 0).is_err());
+    assert!(find_context_tag(&corrupt_after, 1).is_err());
+
+    // Duplicate [0] tags must error.
+    let mut dup = encode_context_tag(0, &encode_integer_value(6));
+    dup.extend_from_slice(&encode_context_tag(0, &encode_integer_value(2)));
+    assert!(find_context_tag(&dup, 0).is_err());
+    assert!(find_context_tag(&dup, 2).is_err());
+}
+
+#[test]
+fn decode_ts_request_rejects_trailing_bytes_corrupt_tlv_and_duplicates() {
+    // Trailing byte after outer TSRequest SEQUENCE.
+    let mut trailing_outer = encode_ts_request(6, None, None, None, None);
+    trailing_outer.push(0x00);
+    assert!(decode_ts_request(&trailing_outer).is_err());
+
+    // Trailing byte inside [0] version.
+    let mut version_with_tail = encode_integer_value(6);
+    version_with_tail.push(0x00);
+    let req = encode_sequence(&encode_context_tag(0, &version_with_tail));
+    assert!(decode_ts_request(&req).is_err());
+
+    // Trailing byte inside [1] negoTokens.
+    let mut nego = encode_sequence(&encode_sequence(&encode_context_tag(
+        0,
+        &encode_octet_string(b"tok"),
+    )));
+    nego.push(0x00);
+    let mut contents = encode_context_tag(0, &encode_integer_value(6));
+    contents.extend_from_slice(&encode_context_tag(1, &nego));
+    assert!(decode_ts_request(&encode_sequence(&contents)).is_err());
+
+    // Corrupt TLV after valid [0] version.
+    let mut with_corrupt = encode_context_tag(0, &encode_integer_value(6));
+    with_corrupt.extend_from_slice(&[0xA3, 0x20, 0x04, 0x01]);
+    assert!(decode_ts_request(&encode_sequence(&with_corrupt)).is_err());
+
+    // Duplicate [0] version or duplicate [3] pubKeyAuth.
+    let mut dup_ver = encode_context_tag(0, &encode_integer_value(6));
+    dup_ver.extend_from_slice(&encode_context_tag(0, &encode_integer_value(2)));
+    assert!(decode_ts_request(&encode_sequence(&dup_ver)).is_err());
+
+    let mut dup_pka = encode_context_tag(0, &encode_integer_value(6));
+    dup_pka.extend_from_slice(&encode_context_tag(3, &encode_octet_string(b"a")));
+    dup_pka.extend_from_slice(&encode_context_tag(3, &encode_octet_string(b"b")));
+    assert!(decode_ts_request(&encode_sequence(&dup_pka)).is_err());
+}
+
+#[test]
+fn decode_spnego_token_enforces_strict_oid_sequence_and_boundaries() {
+    // Wrong OID inside 0x60 APPLICATION[0].
+    let wrong_oid = encode_tlv(TAG_OID, &[0x2a, 0x86, 0x48]);
+    let mech_token = encode_context_tag(2, &encode_octet_string(b"ntlm"));
+    let init = encode_context_tag(0, &encode_sequence(&mech_token));
+    let bad_oid_app0 = encode_tlv(0x60, &[wrong_oid, init.clone()].concat());
+    assert!(decode_spnego_token(&bad_oid_app0).is_err());
+
+    // Wrong tag after SPNEGO_OID (not 0xA0).
+    let wrong_choice = encode_context_tag(1, &encode_sequence(&mech_token));
+    let bad_choice = encode_tlv(0x60, &[SPNEGO_OID, wrong_choice.as_slice()].concat());
+    assert!(decode_spnego_token(&bad_choice).is_err());
+
+    // Non-SEQUENCE inside [0] NegTokenInit.
+    let non_seq_init = encode_context_tag(0, &encode_octet_string(&mech_token));
+    let bad_init_seq = encode_tlv(0x60, &[SPNEGO_OID, non_seq_init.as_slice()].concat());
+    assert!(decode_spnego_token(&bad_init_seq).is_err());
+
+    // Non-SEQUENCE inside [1] NegTokenResp.
+    let bad_resp_seq = encode_context_tag(1, &encode_octet_string(&mech_token));
+    assert!(decode_spnego_token(&bad_resp_seq).is_err());
+
+    // Trailing bytes on outer SPNEGO token.
+    let mut trailing_init = encode_spnego_init(b"ntlm");
+    trailing_init.push(0x00);
+    assert!(decode_spnego_token(&trailing_init).is_err());
+
+    let mut trailing_resp = encode_spnego_response(b"ntlm", None);
+    trailing_resp.push(0x00);
+    assert!(decode_spnego_token(&trailing_resp).is_err());
+
+    // Trailing bytes after [0] NegTokenInit inside 0x60.
+    let bad_after_init = encode_tlv(0x60, &[SPNEGO_OID, init.as_slice(), &[0x00][..]].concat());
+    assert!(decode_spnego_token(&bad_after_init).is_err());
+
+    // Duplicate [2] responseToken in NegTokenResp.
+    let dup_fields = [
+        encode_context_tag(2, &encode_octet_string(b"first")),
+        encode_context_tag(2, &encode_octet_string(b"second")),
+    ]
+    .concat();
+    let dup_resp = encode_context_tag(1, &encode_sequence(&dup_fields));
+    assert!(decode_spnego_token(&dup_resp).is_err());
+}
+
+#[test]
+fn decode_spnego_final_rejects_trailing_bytes_and_duplicate_tags() {
+    // Trailing byte after outer NegTokenResp.
+    let mut trailing = SERVER_2025_FINAL_TOKEN.to_vec();
+    trailing.push(0x00);
+    assert!(decode_spnego_final(&trailing).is_err());
+
+    // Trailing byte inside [0] negState.
+    let bad_state = encode_context_tag(
+        1,
+        &encode_sequence(&encode_context_tag(0, &[TAG_ENUM, 0x01, 0x00, 0xFF])),
+    );
+    assert!(decode_spnego_final(&bad_state).is_err());
+
+    // Duplicate [0] negState.
+    let dup_state = encode_context_tag(
+        1,
+        &encode_sequence(
+            &[
+                encode_context_tag(0, &[TAG_ENUM, 0x01, 0x00]),
+                encode_context_tag(0, &[TAG_ENUM, 0x01, 0x02]),
+            ]
+            .concat(),
+        ),
+    );
+    assert!(decode_spnego_final(&dup_state).is_err());
+
+    // Duplicate [3] mechListMIC.
+    let dup_mic = encode_context_tag(
+        1,
+        &encode_sequence(
+            &[
+                encode_context_tag(3, &encode_octet_string(&[0xAA; 16])),
+                encode_context_tag(3, &encode_octet_string(&[0xBB; 16])),
+            ]
+            .concat(),
+        ),
+    );
+    assert!(decode_spnego_final(&dup_mic).is_err());
 }

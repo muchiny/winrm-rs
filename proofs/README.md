@@ -40,14 +40,16 @@ src/asn1.rs ──Charon──▶ .llbc ──Aeneas──▶ WinrmRs/Code/*.lea
 | `asn1.decode_encode` | Below 2^24, decoding what was encoded gives the length back, and the bytes after it untouched. |
 | `asn1.decode_encode_refused` | From 2^24 up, the decoder refuses what the encoder wrote. |
 
-Two things the proofs made precise, and that no test said:
+Two things the proofs make precise, and that tests alone do not establish for every input:
 
 - `encode_length` is only right **below 2^32**. On a 64-bit target, a larger
   length would be written with its four low bytes alone. No message of
-  4 GiB is ever built, so this is a limit and not a bug, but it is now
-  written down, as the hypothesis of `asn1.encode_length.spec`.
-- `decode_length` reads an encoding that is not the shortest one (`0x81 0x05`
-  for 5). DER forbids it, BER allows it.
+  4 GiB is ever built, so this is a limit and not a bug, but it is written
+  down as the hypothesis of `asn1.encode_length.spec`.
+- `decode_length` enforces strict DER minimal length encodings
+  (ITU-T X.690 §10.1): it refuses non-minimal forms such as `0x81 0x05` or
+  `0x82 0x00 0x80`, indefinite lengths (`0x80`), and long forms of four bytes
+  or more (lengths of 2^24 or more).
 
 ## What is assumed
 

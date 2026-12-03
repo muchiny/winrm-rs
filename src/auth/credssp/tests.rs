@@ -361,6 +361,27 @@ async fn server_pubkeyauth_mismatch_is_refused_before_delegation() {
 }
 
 #[tokio::test]
+async fn downgraded_server_version_is_refused_before_delegation() {
+    for version in [2, 3, 4, 5] {
+        let (err, _) = refused(Fault::ServerVersion(version), 1 << 20).await;
+        assert!(
+            matches!(&err, WinrmError::Protocol(m) if m.contains("unsupported server version")),
+            "version {version}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn newer_server_version_is_accepted() {
+    let (port, log) = test_server::spawn(Fault::ServerVersion(7), EC_CERT_PEM, EC_KEY_PKCS8_PEM);
+    let out = run(&mock_auth(no_verify(), 1 << 20), port, BODY)
+        .await
+        .unwrap();
+    assert_eq!(out, test_server::MOCK_REPLY);
+    assert_eq!(delegations(&log.lock().unwrap()), 1);
+}
+
+#[tokio::test]
 async fn missing_server_pubkeyauth_is_refused_before_delegation() {
     let (err, _) = refused(Fault::NoPubKeyAuth, 1 << 20).await;
     assert!(

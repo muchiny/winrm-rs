@@ -601,7 +601,10 @@ pub(crate) fn random_session_key() -> Result<Zeroizing<[u8; 16]>, crate::error::
 /// `None` for any other length, for a non-hex byte (including a leading `+`,
 /// which `u8::from_str_radix` would accept) and for non-ASCII text. It never
 /// panics.
-#[cfg(any(test, all(debug_assertions, feature = "__internal")))]
+#[cfg(any(
+    test,
+    all(debug_assertions, feature = "credssp", feature = "__internal")
+))]
 pub(crate) fn parse_fixed_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     if s.len() != N.checked_mul(2)? {
         return None;
@@ -621,7 +624,10 @@ pub(crate) fn parse_fixed_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
 
 /// `bytes` in lowercase hexadecimal, for the debug-only dumps
 /// (`CREDSSP_DEBUG`, `CREDSSP_DUMP`).
-#[cfg(any(test, all(debug_assertions, feature = "__internal")))]
+#[cfg(any(
+    test,
+    all(debug_assertions, feature = "credssp", feature = "__internal")
+))]
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));

@@ -86,6 +86,18 @@ pub struct Shell<'a> {
     stderr_decoders: Mutex<StderrDecoders>,
 }
 
+impl std::fmt::Debug for Shell<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shell")
+            .field("host", &crate::transport::redact_userinfo(&self.host))
+            .field("shell_id", &self.shell_id)
+            .field("resource_uri", &self.resource_uri)
+            .field("kind", &self.kind)
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> Shell<'a> {
     pub(crate) fn new(client: &'a WinrmClient, host: String, shell_id: String) -> Self {
         Self {
@@ -162,7 +174,13 @@ impl<'a> Shell<'a> {
     ) -> Result<CommandOutput, WinrmError> {
         let command_id = self
             .client
-            .execute_command(&self.host, &self.shell_id, command, args)
+            .execute_command_with_uri(
+                &self.host,
+                &self.shell_id,
+                command,
+                args,
+                &self.resource_uri,
+            )
             .await?;
         debug!(command_id = ?command_id, "shell command started");
 
@@ -170,59 +188,9 @@ impl<'a> Shell<'a> {
         let timeout_duration = Duration::from_secs(deadline_secs);
         let max_output = self.client.config().max_output_bytes;
 
-        let result = tokio::time::timeout(timeout_duration, async {
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let mut stderr_decoder = ClixmlDecoder::new();
-            // Raw bytes received, so the cap also bounds stderr still
-            // buffered in the decoder.
-            let mut received = 0usize;
-            let mut exit_code: Option<i32> = None;
-
-            let mut pacer = PollPacer::default();
-
-            loop {
-                let polled_at = tokio::time::Instant::now();
-                let output: ReceiveOutput = self
-                    .client
-                    .receive_output_raw(&self.host, &self.shell_id, &command_id)
-                    .await?;
-                // An exit code without the Done state is not progress: only Done
-                // ends the loop, so a server answering that at once is paced.
-                let progressed =
-                    !output.stdout.is_empty() || !output.stderr.is_empty() || output.done;
-                received = received
-                    .saturating_add(output.stdout.len())
-                    .saturating_add(output.stderr.len());
-                stdout.extend_from_slice(&output.stdout);
-                stderr.extend(stderr_decoder.push(&output.stderr));
-
-                if let Some(cap) = max_output
-                    && received > cap
-                {
-                    return Ok(Polled::OverCap(cap));
-                }
-
-                exit_code = output.exit_code.or(exit_code);
-
-                if output.done {
-                    break;
-                }
-
-                if let Some(d) = pacer.delay_after(polled_at.elapsed(), progressed) {
-                    debug!(delay = ?d, "pacing a quick empty poll");
-                    tokio::time::sleep(d).await;
-                }
-            }
-            stderr.extend(stderr_decoder.finish());
-
-            Ok(Polled::Done(CommandOutput {
-                stdout,
-                stderr,
-                exit_code: exit_code.unwrap_or(-1),
-            }))
-        })
-        .await;
+        let result =
+            tokio::time::timeout(timeout_duration, self.poll_command(&command_id, max_output))
+                .await;
 
         // The terminate runs outside the timed future, so a deadline that
         // passes during it cannot discard the output of a finished command.
@@ -247,14 +215,81 @@ impl<'a> Shell<'a> {
         }
     }
 
+    /// Poll `command_id` under this shell's `ResourceURI` until it finishes or
+    /// its raw output exceeds `max_output`.
+    async fn poll_command(
+        &self,
+        command_id: &str,
+        max_output: Option<usize>,
+    ) -> Result<Polled, WinrmError> {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut stderr_decoder = ClixmlDecoder::new();
+        // Raw bytes received, so the cap also bounds stderr still
+        // buffered in the decoder.
+        let mut received = 0usize;
+        let mut exit_code: Option<i32> = None;
+
+        let mut pacer = PollPacer::default();
+
+        loop {
+            let polled_at = tokio::time::Instant::now();
+            let output: ReceiveOutput = self
+                .client
+                .receive_output_raw_with_uri(
+                    &self.host,
+                    &self.shell_id,
+                    command_id,
+                    &self.resource_uri,
+                )
+                .await?;
+            // An exit code without the Done state is not progress: only Done
+            // ends the loop, so a server answering that at once is paced.
+            let progressed = !output.stdout.is_empty() || !output.stderr.is_empty() || output.done;
+            received = received
+                .saturating_add(output.stdout.len())
+                .saturating_add(output.stderr.len());
+            stdout.extend_from_slice(&output.stdout);
+            stderr.extend(stderr_decoder.push(&output.stderr));
+
+            if let Some(cap) = max_output
+                && received > cap
+            {
+                return Ok(Polled::OverCap(cap));
+            }
+
+            exit_code = output.exit_code.or(exit_code);
+
+            if output.done {
+                break;
+            }
+
+            if let Some(d) = pacer.delay_after(polled_at.elapsed(), progressed) {
+                debug!(delay = ?d, "pacing a quick empty poll");
+                tokio::time::sleep(d).await;
+            }
+        }
+        stderr.extend(stderr_decoder.finish());
+
+        Ok(Polled::Done(CommandOutput {
+            stdout,
+            stderr,
+            exit_code: exit_code.unwrap_or(-1),
+        }))
+    }
+
     /// Best effort: tell `command_id` to terminate, bounded by the client's
     /// clean-up budget; a failure is logged at debug and ignored, so it never
     /// replaces the result of the call.
     async fn terminate_best_effort(&self, command_id: &str) {
         crate::client::bounded(
             self.client.cleanup_budget(),
-            self.client
-                .signal_terminate(&self.host, &self.shell_id, command_id),
+            self.client.signal_terminate_with_uri(
+                &self.host,
+                &self.shell_id,
+                command_id,
+                &self.resource_uri,
+            ),
         )
         .await
         .inspect_err(|e| debug!(error = %e, "failed to terminate command (best-effort)"))
@@ -324,6 +359,17 @@ impl<'a> Shell<'a> {
     /// [`download_file`](crate::WinrmClient::download_file) always use the
     /// flags.
     ///
+    /// # Script size limit
+    ///
+    /// Because WinRS executes the command through `cmd.exe /C`, the full command
+    /// line is subject to Windows `cmd.exe`'s 8,191-character cap. After the
+    /// `powershell.exe` path, flags, and UTF-16LE + base64 expansion of
+    /// `-EncodedCommand` (~2.67× for ASCII), scripts longer than roughly 3,000
+    /// ASCII characters will fail on the host. For larger scripts, upload a
+    /// `.ps1` file with [`WinrmClient::upload_file`](crate::WinrmClient::upload_file)
+    /// and invoke it, or pass input through [`start_command`](Self::start_command)
+    /// and [`send_input`](Self::send_input).
+    ///
     /// # Errors
     ///
     /// Those of [`run_command`](Self::run_command). A script that fails is
@@ -344,6 +390,10 @@ impl<'a> Shell<'a> {
     /// [`CancellationToken`](crate::CancellationToken). It starts PowerShell by
     /// the same full path as [`run_powershell`](Self::run_powershell) (never
     /// the 32-bit one).
+    ///
+    /// Subject to the same `cmd.exe` 8,191-character command-line cap (~3,000
+    /// ASCII characters after UTF-16LE + base64 encoding) as
+    /// [`run_powershell`](Self::run_powershell).
     ///
     /// # Errors
     ///
@@ -384,7 +434,7 @@ impl<'a> Shell<'a> {
         // low-level builder directly.
         let endpoint = self.client.endpoint(&self.host);
         let config = self.client.config();
-        let envelope = if command_id.is_empty() || command_id == self.shell_id {
+        let envelope = if self.is_psrp() && (command_id.is_empty() || command_id == self.shell_id) {
             // PSRP without a command: no CommandId on the stream.
             soap::send_psrp_request(
                 &endpoint,
@@ -442,10 +492,11 @@ impl<'a> Shell<'a> {
                 config.max_envelope_size,
             )
         } else {
-            soap::signal_ctrl_c_request(
+            soap::signal_ctrl_c_request_with_uri(
                 &endpoint,
                 &self.shell_id,
                 command_id,
+                &self.resource_uri,
                 config.operation_timeout_secs,
                 config.max_envelope_size,
             )
@@ -471,6 +522,8 @@ impl<'a> Shell<'a> {
         args: &[&str],
         command_id: &str,
     ) -> Result<String, WinrmError> {
+        crate::client::validate_command_args(command, args)?;
+        soap::validate_xml_1_0_text("command_id", command_id)?;
         let endpoint = self.client.endpoint(&self.host);
         let config = self.client.config();
         let envelope = soap::execute_command_with_id_request(
@@ -518,6 +571,7 @@ impl<'a> Shell<'a> {
     /// # }
     /// ```
     pub async fn start_command(&self, command: &str, args: &[&str]) -> Result<String, WinrmError> {
+        crate::client::validate_command_args(command, args)?;
         let endpoint = self.client.endpoint(&self.host);
         let config = self.client.config();
         let envelope = soap::execute_command_request_with_uri(
@@ -682,10 +736,15 @@ impl<'a> Shell<'a> {
             // leaked a shell against `MaxShellsPerUser` until Create started
             // failing with `InternalError`. Tear it down, then surface the
             // original error.
-            if let Err(delete_err) = self
-                .client
-                .delete_shell_with_resource_uri(&self.host, &self.shell_id, &self.resource_uri)
-                .await
+            if let Err(delete_err) = crate::client::bounded(
+                self.client.cleanup_budget(),
+                self.client.delete_shell_with_resource_uri(
+                    &self.host,
+                    &self.shell_id,
+                    &self.resource_uri,
+                ),
+            )
+            .await
             {
                 tracing::debug!(
                     shell_id = ?self.shell_id,

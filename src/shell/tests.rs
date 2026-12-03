@@ -1694,3 +1694,282 @@ async fn a_disconnect_answered_by_what_is_no_answer_deletes_the_shell() {
         drop(server);
     }
 }
+
+#[tokio::test]
+async fn shell_run_command_uses_custom_resource_uri_for_execute_receive_and_terminate() {
+    use crate::soap::envelope::request_action;
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_DELETE, ACTION_RECEIVE, ACTION_RECONNECT, ACTION_SIGNAL,
+        RESOURCE_URI_CMD,
+    };
+
+    const CUSTOM_URI: &str = "http://schemas.example.com/custom/shell";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_RECONNECT))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_COMMAND))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>TC</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_RECEIVE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(DONE_OK))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_SIGNAL))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_DELETE))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let shell = client
+        .reconnect_shell("127.0.0.1", "CUSTOM-SH", CUSTOM_URI)
+        .await
+        .unwrap();
+    let out = shell.run_command("echo", &["ok"]).await.unwrap();
+    assert_eq!(out.stdout, b"ok");
+    assert_eq!(out.exit_code, 3);
+    shell.close().await.unwrap();
+
+    let bodies: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| String::from_utf8(r.body).unwrap())
+        .collect();
+    let actions: Vec<Option<&str>> = bodies.iter().map(|b| request_action(b)).collect();
+    assert_eq!(
+        actions,
+        [
+            Some(ACTION_RECONNECT),
+            Some(ACTION_COMMAND),
+            Some(ACTION_RECEIVE),
+            Some(ACTION_SIGNAL),
+            Some(ACTION_DELETE),
+        ]
+    );
+    let expected_uri =
+        format!(r#"<wsman:ResourceURI s:mustUnderstand="true">{CUSTOM_URI}</wsman:ResourceURI>"#);
+    for body in &bodies {
+        assert!(body.contains(&expected_uri), "{body}");
+        assert!(!body.contains(RESOURCE_URI_CMD), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn signal_ctrl_c_on_custom_non_psrp_shell_uses_custom_uri_and_cmd_code() {
+    use crate::soap::namespaces::{
+        ACTION_SIGNAL, RESOURCE_URI_CMD, SIGNAL_CTRL_C, SIGNAL_PSRP_CTRL_C,
+    };
+
+    const CUSTOM_URI: &str = "http://schemas.example.com/custom/shell";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_SIGNAL))
+        .and(body_string_contains(CUSTOM_URI))
+        .and(body_string_contains(SIGNAL_CTRL_C))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_ok(&server, "<s:Envelope><s:Body/></s:Envelope>", u64::MAX).await;
+
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let shell = client
+        .reconnect_shell("127.0.0.1", "CUSTOM-SH", CUSTOM_URI)
+        .await
+        .unwrap();
+    shell.signal_ctrl_c("CMD-CUSTOM").await.unwrap();
+    shell.close().await.unwrap();
+
+    let signals: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| String::from_utf8(r.body).unwrap())
+        .filter(|body| body.contains(ACTION_SIGNAL))
+        .collect();
+    assert_eq!(signals.len(), 1);
+    assert!(signals[0].contains(CUSTOM_URI), "{}", signals[0]);
+    assert!(signals[0].contains(SIGNAL_CTRL_C), "{}", signals[0]);
+    assert!(!signals[0].contains(RESOURCE_URI_CMD), "{}", signals[0]);
+    assert!(!signals[0].contains(SIGNAL_PSRP_CTRL_C), "{}", signals[0]);
+}
+
+#[tokio::test]
+async fn send_input_on_non_psrp_shell_preserves_end_of_stream_even_for_empty_or_shell_id() {
+    let server = MockServer::start().await;
+    mount_ok(
+        &server,
+        "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-CMD-INP</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        1,
+    )
+    .await;
+    mount_ok(&server, "<s:Envelope><s:Body/></s:Envelope>", u64::MAX).await;
+
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+    shell.send_input("", b"eof1", true).await.unwrap();
+    shell.send_input("SH-CMD-INP", b"eof2", true).await.unwrap();
+    shell.close().await.unwrap();
+
+    let sends: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .filter(|body| body.contains("/shell/Send"))
+        .collect();
+    assert_eq!(sends.len(), 2);
+    assert!(sends[0].contains(r#"CommandId="""#), "{}", sends[0]);
+    assert!(sends[0].contains(r#"End="true""#), "{}", sends[0]);
+    assert!(
+        sends[1].contains(r#"CommandId="SH-CMD-INP""#),
+        "{}",
+        sends[1]
+    );
+    assert!(sends[1].contains(r#"End="true""#), "{}", sends[1]);
+}
+
+#[tokio::test]
+async fn disconnect_fallback_delete_is_bounded_by_cleanup_budget() {
+    use crate::soap::namespaces::{ACTION_DELETE, ACTION_DISCONNECT};
+    use std::time::{Duration, Instant};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_DISCONNECT))
+        .respond_with(fault("w:UnsupportedFeature"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_DELETE))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<s:Envelope><s:Body/></s:Envelope>")
+                .set_delay(Duration::from_secs(30)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_ok(
+        &server,
+        "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-BUDGET</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        1,
+    )
+    .await;
+
+    let config = WinrmConfig {
+        operation_timeout_secs: 1,
+        ..basic_config(server.address().port())
+    };
+    let client = WinrmClient::new(config, test_creds()).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+
+    let started = Instant::now();
+    let err = shell.disconnect().await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            WinrmError::Soap(crate::error::SoapError::Fault { code, .. })
+                if code == "w:UnsupportedFeature"
+        ),
+        "{err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "fallback delete should be bounded by cleanup_budget (1 s), took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn shell_debug_redacts_secrets_and_shows_metadata() {
+    let server = MockServer::start().await;
+    mount_ok(
+        &server,
+        "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-DBG</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        1,
+    )
+    .await;
+    mount_ok(&server, "<s:Envelope><s:Body/></s:Envelope>", u64::MAX).await;
+
+    let creds = WinrmCredentials::new("admin", "SHELL-SECRET-PW", "CORP");
+    let client = WinrmClient::new(basic_config(server.address().port()), creds).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+    let dbg = format!("{shell:?}");
+    assert!(dbg.contains("Shell"), "{dbg}");
+    assert!(dbg.contains("SH-DBG"), "{dbg}");
+    assert!(dbg.contains("windows/shell/cmd"), "{dbg}");
+    assert!(!dbg.contains("SHELL-SECRET-PW"), "{dbg}");
+    shell.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn shell_rejects_illegal_xml_1_0_chars_before_sending() {
+    use crate::soap::namespaces::ACTION_COMMAND;
+
+    let server = MockServer::start().await;
+    mount_ok(
+        &server,
+        "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-XML</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        1,
+    )
+    .await;
+    mount_ok(&server, "<s:Envelope><s:Body/></s:Envelope>", u64::MAX).await;
+
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+
+    assert!(matches!(
+        shell.run_command("bad\0cmd", &[]).await,
+        Err(WinrmError::Config(_))
+    ));
+    assert!(matches!(
+        shell.start_command("ok", &["bad\x08arg"]).await,
+        Err(WinrmError::Config(_))
+    ));
+    assert!(matches!(
+        shell.start_command_with_id("ok", &[], "id\x0B").await,
+        Err(WinrmError::Config(_))
+    ));
+    shell.close().await.unwrap();
+
+    let commands = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| String::from_utf8_lossy(&r.body).contains(ACTION_COMMAND))
+        .count();
+    assert_eq!(commands, 0);
+}

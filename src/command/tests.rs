@@ -162,3 +162,15 @@ fn quote_powershell_string_round_trips() {
         assert_eq!(quote_free(inner), quote_free(input), "{input:?}");
     }
 }
+
+#[test]
+fn command_output_derives_debug_clone_and_eq() {
+    let a = CommandOutput {
+        stdout: b"hello".to_vec(),
+        stderr: b"warn".to_vec(),
+        exit_code: 0,
+    };
+    let b = a.clone();
+    assert_eq!(a, b);
+    assert!(format!("{a:?}").contains("CommandOutput"));
+}

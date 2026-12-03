@@ -170,9 +170,7 @@ fn real_timed_out_fault_is_the_timed_out_fault() {
         "The WS-Management service cannot complete the operation within the time specified \
          in OperationTimeout."
     );
-    let err = parse_receive_output_raw(FAULT_TIMED_OUT)
-        .err()
-        .expect("a fault");
+    let err = parse_receive_output_raw(FAULT_TIMED_OUT).expect_err("a fault");
     assert!(is_timed_out_fault(&err));
 }
 
@@ -1063,7 +1061,7 @@ fn a_fault_cut_short_is_still_a_fault() {
         fault_of(xml),
         ("w:TimedOut".to_string(), "SOAP fault".to_string())
     );
-    let err = parse_receive_output_raw(xml).err().expect("a fault");
+    let err = parse_receive_output_raw(xml).expect_err("a fault");
     assert!(is_timed_out_fault(&err));
     assert!(matches!(
         parse_enumerate_response(xml),
@@ -1134,13 +1132,11 @@ fn timed_out_fault_is_found_in_a_parsed_server_fault() {
             <s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:TimedOut</s:Value></s:Subcode></s:Code>
             <s:Reason><s:Text xml:lang="en-US">timed out</s:Text></s:Reason>
         </s:Fault></s:Body></s:Envelope>"#;
-    let err = parse_receive_output_raw(xml).err().expect("fault expected");
+    let err = parse_receive_output_raw(xml).expect_err("fault expected");
     assert!(is_timed_out_fault(&err));
 
     let xml = xml.replace("w:TimedOut", "w:AccessDenied");
-    let err = parse_receive_output_raw(&xml)
-        .err()
-        .expect("fault expected");
+    let err = parse_receive_output_raw(&xml).expect_err("fault expected");
     assert!(!is_timed_out_fault(&err));
 }
 
@@ -2016,4 +2012,17 @@ proptest::proptest! {
             }
         }
     }
+}
+
+#[test]
+fn receive_output_derives_debug_clone_and_eq() {
+    let a = ReceiveOutput {
+        stdout: b"out".to_vec(),
+        stderr: b"err".to_vec(),
+        exit_code: Some(0),
+        done: true,
+    };
+    let b = a.clone();
+    assert_eq!(a, b);
+    assert!(format!("{a:?}").contains("ReceiveOutput"));
 }

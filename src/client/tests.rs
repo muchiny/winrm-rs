@@ -1379,7 +1379,7 @@ fn certificate_auth_requires_cert_pem() {
         ..Default::default()
     };
     let result = WinrmClient::new(config, test_creds());
-    let err = result.err().expect("should fail without client_cert_pem");
+    let err = result.expect_err("should fail without client_cert_pem");
     let msg = format!("{err}");
     assert!(
         msg.contains("client_cert_pem"),
@@ -1397,7 +1397,7 @@ fn certificate_auth_requires_key_pem() {
         ..Default::default()
     };
     let result = WinrmClient::new(config, test_creds());
-    let err = result.err().expect("should fail without client_key_pem");
+    let err = result.expect_err("should fail without client_key_pem");
     let msg = format!("{err}");
     assert!(
         msg.contains("client_key_pem"),
@@ -3641,8 +3641,7 @@ async fn receive_output_other_faults_are_still_errors() {
         let err = client
             .receive_output("127.0.0.1", "S1", "C1")
             .await
-            .err()
-            .expect("a non-TimedOut fault must be an error");
+            .expect_err("a non-TimedOut fault must be an error");
         assert!(
             matches!(&err, WinrmError::Soap(crate::error::SoapError::Fault { code: c, .. }) if c == code),
             "{code} must stay an error, got {err:?}"
@@ -4943,5 +4942,189 @@ async fn download_file_with_timeout_expires_on_a_silent_host() {
         count_containing(&bodies, "transfer/Delete"),
         1,
         "{bodies:?}"
+    );
+}
+
+#[tokio::test]
+async fn run_wql_custom_namespace_sends_custom_resource_uri_on_pull() {
+    const CUSTOM_URI: &str = "http://schemas.microsoft.com/wbem/wsman/1/wmi/root/StandardCimv2/*";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("enumeration/Enumerate"))
+        .and(body_string_contains(CUSTOM_URI))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><wsen:EnumerateResponse>\
+             <wsen:EnumerationContext>ctx-custom-1</wsen:EnumerationContext>\
+             <w:Items><p:MSFT_NetAdapter><p:Name>eth0</p:Name></p:MSFT_NetAdapter></w:Items>\
+             </wsen:EnumerateResponse></s:Body></s:Envelope>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("enumeration/Pull"))
+        .and(body_string_contains(CUSTOM_URI))
+        .and(body_string_contains("ctx-custom-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><n:PullResponse>\
+             <n:Items><p:MSFT_NetAdapter><p:Name>eth1</p:Name></p:MSFT_NetAdapter></n:Items>\
+             <n:EndOfSequence/></n:PullResponse></s:Body></s:Envelope>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let items = client
+        .run_wql(
+            "127.0.0.1",
+            "SELECT Name FROM MSFT_NetAdapter",
+            Some("root/StandardCimv2"),
+        )
+        .await
+        .unwrap();
+    assert!(items.contains("eth0") && items.contains("eth1"), "{items}");
+    let bodies = received_bodies(&server).await;
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        assert!(body.contains(CUSTOM_URI), "{body}");
+        assert!(!body.contains("root/cimv2"), "{body}");
+    }
+}
+
+#[test]
+fn winrm_client_debug_redacts_secrets() {
+    let config = WinrmConfig {
+        proxy: Some(SecretString::from(
+            "http://puser:PROXY-SECRET@127.0.0.1:8080".to_string(),
+        )),
+        env_vars: vec![("API_TOKEN".into(), "ENV-SECRET".into())],
+        ..basic_config(5985)
+    };
+    let creds = WinrmCredentials::new("admin", "SUPER-SECRET-PW", "CORP");
+    let client = WinrmClient::new(config, creds).unwrap();
+    let dbg = format!("{client:?}");
+    assert!(dbg.contains("WinrmClient"), "{dbg}");
+    assert!(dbg.contains("remote_path_policy"), "{dbg}");
+    assert!(!dbg.contains("SUPER-SECRET-PW"), "{dbg}");
+    assert!(!dbg.contains("PROXY-SECRET"), "{dbg}");
+    assert!(!dbg.contains("ENV-SECRET"), "{dbg}");
+}
+
+#[tokio::test]
+async fn client_rejects_illegal_xml_1_0_chars_before_sending() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let port = server.address().port();
+
+    let client = WinrmClient::new(basic_config(port), test_creds()).unwrap();
+    assert!(matches!(
+        client.run_command("127.0.0.1", "cmd\0evil", &[]).await,
+        Err(WinrmError::Config(_))
+    ));
+    assert!(matches!(
+        client
+            .run_command("127.0.0.1", "cmd", &["ok", "bad\x0Barg"])
+            .await,
+        Err(WinrmError::Config(_))
+    ));
+    assert!(matches!(
+        client
+            .execute_command("127.0.0.1", "S1", "bad\u{FFFE}", &[])
+            .await,
+        Err(WinrmError::Config(_))
+    ));
+    assert!(matches!(
+        client
+            .run_wql("127.0.0.1", "SELECT \x0C FROM X", None)
+            .await,
+        Err(WinrmError::Config(_))
+    ));
+    assert!(matches!(
+        client
+            .run_wql("127.0.0.1", "SELECT * FROM X", Some("root/\u{FFFF}"))
+            .await,
+        Err(WinrmError::Config(_))
+    ));
+
+    let bad_dir_client = WinrmClient::new(
+        WinrmConfig {
+            working_directory: Some("C:\\dir\x07".into()),
+            ..basic_config(port)
+        },
+        test_creds(),
+    )
+    .unwrap();
+    assert!(matches!(
+        bad_dir_client.create_shell("127.0.0.1").await,
+        Err(WinrmError::Config(_))
+    ));
+
+    let bad_env_client = WinrmClient::new(
+        WinrmConfig {
+            env_vars: vec![("K".into(), "V\x01".into())],
+            ..basic_config(port)
+        },
+        test_creds(),
+    )
+    .unwrap();
+    assert!(matches!(
+        bad_env_client.create_shell("127.0.0.1").await,
+        Err(WinrmError::Config(_))
+    ));
+
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn run_in_shell_output_limit_bounds_hanging_terminate() {
+    let server = MockServer::start().await;
+    mount_ok(&server, SHELL_S1, 1).await;
+    mount_ok(&server, COMMAND_C1, 1).await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stdout" CommandId="C1">aGVsbG8=</rsp:Stream>
+                </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("signal/terminate"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(EMPTY_BODY)
+                .set_delay(Duration::from_secs(30)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_BODY))
+        .mount(&server)
+        .await;
+
+    let config = WinrmConfig {
+        operation_timeout_secs: 1,
+        max_output_bytes: Some(4),
+        ..basic_config(server.address().port())
+    };
+    let client = WinrmClient::new(config, test_creds()).unwrap();
+
+    let started = std::time::Instant::now();
+    let err = client.run_command("127.0.0.1", "x", &[]).await.unwrap_err();
+    assert!(
+        matches!(err, WinrmError::OutputLimit { limit: 4, .. }),
+        "got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "terminate should be bounded by cleanup_budget (1 s), took {:?}",
+        started.elapsed()
     );
 }

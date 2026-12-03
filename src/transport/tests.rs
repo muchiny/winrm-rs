@@ -442,7 +442,7 @@ fn user_agent_with_a_line_break_is_refused() {
     for (auth_method, use_tls) in methods {
         let build = |user_agent: &str| {
             let config = WinrmConfig {
-                auth_method,
+                auth_method: auth_method.clone(),
                 use_tls,
                 // Basic over plain HTTP needs `Never`; the others keep `Auto`.
                 encryption: if matches!(auth_method, AuthMethod::Basic) {
@@ -1482,7 +1482,7 @@ fn basic_over_http_is_refused_unless_encryption_is_never() {
         )
     };
     for mode in [EncryptionMode::Auto, EncryptionMode::Always] {
-        let err = basic(false, mode).err().expect("refused");
+        let err = basic(false, mode.clone()).err().expect("refused");
         assert!(
             matches!(&err, WinrmError::Config(m) if m.contains("EncryptionMode::Never") && m.contains("use_tls")),
             "{mode:?}: {err:?}"
@@ -3790,7 +3790,7 @@ async fn kerberos_without_the_feature_sends_nothing_in_any_mode() {
         let transport = HttpTransport::new(
             WinrmConfig {
                 auth_method: AuthMethod::Kerberos,
-                encryption,
+                encryption: encryption.clone(),
                 port: Some(port),
                 ..WinrmConfig::http()
             },
@@ -3948,15 +3948,23 @@ fn seals_follows_mode_and_scheme_for_ntlm_and_kerberos() {
         (EncryptionMode::Always, true, true),
         (EncryptionMode::Never, false, false),
     ] {
-        assert_eq!(seals(AuthMethod::Ntlm, mode, false), http, "{mode:?} HTTP");
-        assert_eq!(seals(AuthMethod::Ntlm, mode, true), https, "{mode:?} HTTPS");
         assert_eq!(
-            seals(AuthMethod::Kerberos, mode, false),
+            seals(AuthMethod::Ntlm, mode.clone(), false),
+            http,
+            "{mode:?} HTTP"
+        );
+        assert_eq!(
+            seals(AuthMethod::Ntlm, mode.clone(), true),
+            https,
+            "{mode:?} HTTPS"
+        );
+        assert_eq!(
+            seals(AuthMethod::Kerberos, mode.clone(), false),
             http,
             "{mode:?} Kerberos HTTP"
         );
         assert_eq!(
-            seals(AuthMethod::Kerberos, mode, true),
+            seals(AuthMethod::Kerberos, mode.clone(), true),
             https,
             "{mode:?} Kerberos HTTPS"
         );
@@ -3992,16 +4000,34 @@ fn auto_seals_over_https_when_the_certificate_is_not_verified() {
     for method in [AuthMethod::Ntlm, AuthMethod::Kerberos] {
         let name = format!("{method:?}");
         // HTTPS, certificate not verified: sealed under Auto and Always.
-        assert!(seals(method, EncryptionMode::Auto, true, true), "{name}");
-        assert!(seals(method, EncryptionMode::Always, true, true), "{name}");
+        assert!(
+            seals(method.clone(), EncryptionMode::Auto, true, true),
+            "{name}"
+        );
+        assert!(
+            seals(method.clone(), EncryptionMode::Always, true, true),
+            "{name}"
+        );
         // HTTPS, certificate verified: TLS alone under Auto.
-        assert!(!seals(method, EncryptionMode::Auto, true, false), "{name}");
+        assert!(
+            !seals(method.clone(), EncryptionMode::Auto, true, false),
+            "{name}"
+        );
         // Plain HTTP: sealed under Auto, with or without the flag.
-        assert!(seals(method, EncryptionMode::Auto, false, true), "{name}");
-        assert!(seals(method, EncryptionMode::Auto, false, false), "{name}");
+        assert!(
+            seals(method.clone(), EncryptionMode::Auto, false, true),
+            "{name}"
+        );
+        assert!(
+            seals(method.clone(), EncryptionMode::Auto, false, false),
+            "{name}"
+        );
         // `Never` is still accepted over HTTPS without verification, and
         // still does not seal.
-        assert!(!seals(method, EncryptionMode::Never, true, true), "{name}");
+        assert!(
+            !seals(method.clone(), EncryptionMode::Never, true, true),
+            "{name}"
+        );
     }
     assert_eq!(
         Route::for_config(&config(AuthMethod::Ntlm, EncryptionMode::Auto, true, true)),
@@ -4487,21 +4513,24 @@ fn route_follows_method_mode_and_scheme() {
             Route::KerberosPlain
         };
         assert_eq!(
-            route(AuthMethod::Ntlm, mode, tls),
+            route(AuthMethod::Ntlm, mode.clone(), tls),
             ntlm,
             "NTLM {mode:?} tls={tls}"
         );
         assert_eq!(
-            route(AuthMethod::Kerberos, mode, tls),
+            route(AuthMethod::Kerberos, mode.clone(), tls),
             krb,
             "Kerberos {mode:?} tls={tls}"
         );
-        assert_eq!(route(AuthMethod::Basic, mode, tls), Route::Basic);
+        assert_eq!(route(AuthMethod::Basic, mode.clone(), tls), Route::Basic);
         assert_eq!(
-            route(AuthMethod::Certificate, mode, tls),
+            route(AuthMethod::Certificate, mode.clone(), tls),
             Route::Certificate
         );
-        assert_eq!(route(AuthMethod::CredSsp, mode, tls), Route::CredSsp);
+        assert_eq!(
+            route(AuthMethod::CredSsp, mode.clone(), tls),
+            Route::CredSsp
+        );
     }
     for r in [Route::Sealed, Route::NtlmOverTls, Route::KerberosOverTls] {
         assert!(r.needs_conn_slot(), "{r:?}");
@@ -6801,7 +6830,7 @@ async fn pin_refuses_another_certificate() {
             EC_CERT_PEM,
             EC_KEY_PKCS8_PEM,
         ));
-        let mut config = tls_config(auth_method, port);
+        let mut config = tls_config(auth_method.clone(), port);
         config.max_retries = 2;
         if matches!(auth_method, AuthMethod::Certificate) {
             config.client_cert_pem = Some(client_files.cert.clone());
@@ -7306,7 +7335,7 @@ async fn ntlm_type2_connection_close_fails_closed_before_type3() {
             auth_method: AuthMethod::Ntlm,
             use_tls: true,
             accept_invalid_certs: true,
-            encryption,
+            encryption: encryption.clone(),
             port: Some(port),
             max_retries: 2,
             connect_timeout_secs: 1,
@@ -7344,7 +7373,7 @@ async fn ntlm_tcp_drop_after_type2_fails_closed_never_opens_second_connection() 
             auth_method: AuthMethod::Ntlm,
             use_tls: true,
             accept_invalid_certs: true,
-            encryption,
+            encryption: encryption.clone(),
             port: Some(port),
             max_retries: 2,
             connect_timeout_secs: 1,

@@ -584,7 +584,7 @@ impl std::fmt::Debug for EnvVarNames<'_> {
 /// [`Self::Auto`] now seals Kerberos over HTTP and over HTTPS with
 /// `accept_invalid_certs`, and [`Self::Never`] is the way back if that
 /// fails.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EncryptionMode {
     /// Seal every SOAP body over HTTP (NTLM and Kerberos), and over HTTPS
@@ -679,7 +679,7 @@ pub enum TlsProvider {
 }
 
 /// Authentication method for the WinRM HTTP transport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AuthMethod {
     /// HTTP Basic authentication. Credentials are sent as a base64-encoded

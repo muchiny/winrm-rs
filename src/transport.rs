@@ -423,7 +423,7 @@ impl Sealer {
 }
 
 /// Name of an auth method in error messages.
-fn method_name(method: AuthMethod) -> &'static str {
+fn method_name(method: &AuthMethod) -> &'static str {
     match method {
         AuthMethod::Ntlm => "NTLM",
         AuthMethod::Kerberos => "Kerberos",
@@ -904,7 +904,7 @@ fn check_encryption_policy(config: &WinrmConfig) -> Result<(), WinrmError> {
             "EncryptionMode::Always: winrm-rs seals SOAP bodies only with NTLM and \
              Kerberos and does not seal {}; use EncryptionMode::Auto, where HTTPS protects \
              the bodies",
-            method_name(config.auth_method)
+            method_name(&config.auth_method)
         )));
     }
     Ok(())
@@ -1782,7 +1782,7 @@ impl HttpTransport {
         url: &str,
         budget: Duration,
     ) -> Result<Box<AuthConn>, WinrmError> {
-        let method = self.config.auth_method;
+        let method = &self.config.auth_method;
         let handshake = async {
             for _ in 0..2 {
                 let mut conn = self.new_conn(host)?;
@@ -1911,7 +1911,7 @@ impl HttpTransport {
         let mut outcome = Self::exchange_on(&mut conn, url, body, sealed, cap).await;
         if reused && matches!(&outcome, Err(SealedFailure::Error(e)) if Self::is_retryable(e)) {
             debug!(
-                method = method_name(self.config.auth_method),
+                method = method_name(&self.config.auth_method),
                 "reused dedicated connection is gone and nothing was sent; authenticating a new one"
             );
             drop(conn);
@@ -1928,7 +1928,7 @@ impl HttpTransport {
                 Err(WinrmError::Soap(fault))
             }
             Err(SealedFailure::Unauthorized) => {
-                let name = method_name(self.config.auth_method);
+                let name = method_name(&self.config.auth_method);
                 let kind = if sealed { "sealed " } else { "" };
                 Err(WinrmError::Connection(format!(
                     "HTTP 401 to a {kind}{name} request on an authenticated connection: the \
@@ -1986,7 +1986,7 @@ impl HttpTransport {
                 "sealed exchange on a connection without a sealing session".into(),
             )));
         };
-        let name = method_name(session.auth_method());
+        let name = method_name(&session.auth_method());
         // Every envelope of this crate carries a MessageID (`soap::envelope`).
         if session.binds_answers_by_relates_to() && crate::soap::parser::message_id(body).is_none()
         {

@@ -13,9 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `WinrmClient::download_file_with_cancel`, with bounded remote shell
   cleanup on timeout or cancellation.
 - Common trait implementations: `Debug`, `Clone`, `PartialEq`, `Eq` on
-  `ReceiveOutput`; `Clone`, `PartialEq`, `Eq` on `CommandOutput`; `Copy`,
-  `PartialEq`, `Eq` on `AuthMethod`; `Copy`, `Eq` on `EncryptionMode`; `Debug`
-  on `NeedsCredentials` and `Ready`; and redacted `Debug` on `WinrmClient`,
+  `ReceiveOutput`; `Clone`, `PartialEq`, `Eq` on `CommandOutput`; `PartialEq`,
+  `Eq` on `AuthMethod`; `Eq` on `EncryptionMode`; `Debug` on
+  `NeedsCredentials` and `Ready`; and redacted `Debug` on `WinrmClient`,
   `WinrmClientBuilder`, and `Shell`.
 - `#[tracing::instrument]` spans on `upload_file`, `download_file`,
   `run_command_with_cancel`, and `run_powershell_with_cancel`.

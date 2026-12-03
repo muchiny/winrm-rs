@@ -236,18 +236,18 @@ fn debug_redacts_a_one_line_base64_key() {
 }
 
 #[test]
-fn auth_method_and_encryption_mode_are_copy_and_eq() {
-    fn assert_copy_eq<T: Copy + PartialEq + Eq>() {}
-    assert_copy_eq::<AuthMethod>();
-    assert_copy_eq::<EncryptionMode>();
+fn auth_method_and_encryption_mode_are_clone_and_eq() {
+    fn assert_clone_eq<T: Clone + PartialEq + Eq>() {}
+    assert_clone_eq::<AuthMethod>();
+    assert_clone_eq::<EncryptionMode>();
 
     let method = AuthMethod::Ntlm;
-    let method_copy = method;
-    assert_eq!(method, method_copy);
+    let method_clone = method.clone();
+    assert_eq!(method, method_clone);
     assert_ne!(method, AuthMethod::Basic);
 
     let mode = EncryptionMode::Auto;
-    let mode_copy = mode;
-    assert_eq!(mode, mode_copy);
+    let mode_clone = mode.clone();
+    assert_eq!(mode, mode_clone);
     assert_ne!(mode, EncryptionMode::Never);
 }

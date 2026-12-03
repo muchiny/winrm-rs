@@ -354,7 +354,9 @@ async fn kdc_establish_refuses_an_ap_rep_from_another_context() {
     let foreign = ap_rep_of_another_context();
     for encryption in [EncryptionMode::Auto, EncryptionMode::Never] {
         let (server, acceptor) = serve(Some(foreign.clone())).await;
-        let result = client(&server, encryption).create_shell("127.0.0.1").await;
+        let result = client(&server, encryption.clone())
+            .create_shell("127.0.0.1")
+            .await;
         acceptor.assert_no_problem();
         match result {
             Err(WinrmError::Authentication(m)) => assert!(

@@ -5642,7 +5642,7 @@ async fn kerberos_channel_binding_through_a_tls_relay_is_refused() {
         EncryptionMode::Auto,
         EncryptionMode::Always,
     ] {
-        let (client, host) = kerberos_client_through_relay(&relay, mode);
+        let (client, host) = kerberos_client_through_relay(&relay, mode.clone());
         let err = client
             .run_command(&host, "whoami", &[])
             .await
@@ -5680,7 +5680,7 @@ async fn assert_split_relay_fails_at_the_handshake() {
         EncryptionMode::Always,
     ] {
         let relay = TlsRecordingRelay::start_with(https_port, true);
-        let (client, host) = kerberos_client_through_relay(&relay, mode);
+        let (client, host) = kerberos_client_through_relay(&relay, mode.clone());
         let err = client
             .run_command(&host, "whoami", &[])
             .await
@@ -5760,7 +5760,7 @@ async fn always_seals_inside_tls_seen_by_a_relay_with_dc_cbt_none() {
             let relay = TlsRecordingRelay::start(https_port);
             let config = WinrmConfig {
                 auth_method: AuthMethod::Ntlm,
-                encryption: mode,
+                encryption: mode.clone(),
                 use_tls: true,
                 accept_invalid_certs: true,
                 port: Some(relay.port),
@@ -5793,7 +5793,7 @@ async fn kerberos_over_https_with_dc_cbt_strict() {
             EncryptionMode::Auto,
             EncryptionMode::Always,
         ] {
-            let (client, host) = kerberos_https_client_from_env(|c| c.encryption = mode);
+            let (client, host) = kerberos_https_client_from_env(|c| c.encryption = mode.clone());
             let out = client
                 .run_command(&host, "whoami", &[])
                 .await

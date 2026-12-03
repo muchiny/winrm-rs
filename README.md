@@ -497,7 +497,8 @@ winrm-rs logs through `tracing`. Below `trace` it logs no command text, argument
 | **v1.4** | `before_send` request hook | Done |
 | **v2.0** | HTTPS on 5986 by default, `WinrmConfig::https()` / `http()` presets, opt-in environment proxies and SOAP body logging | Done |
 | **v2.1** | MSRV 1.99, four more runnable examples | Done |
-| **v3.0** | Errors typed by cause (breaking), server answers read with an XML parser, host-side check of transfer paths, MSRV 1.100 | **Current** |
+| **v3.0** | Errors typed by cause (breaking), server answers read with an XML parser, host-side check of transfer paths, MSRV 1.100 | Done |
+| **v3.1** | Protocol, ASN.1 DER, NTLM-over-TLS and CredSSP hardening, relaxed builder typestate, transfer timeout/cancel | **Current** |
 | **v3.x** | CredSSP stabilization (`--features credssp`) | Planned |
 
 ## Comparison

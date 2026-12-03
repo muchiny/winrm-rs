@@ -23,7 +23,7 @@ url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
 
 [policy.winrm-rs]
-audit-as-crates-io = true
+audit-as-crates-io = false
 
 [[exemptions.aho-corasick]]
 version = "1.1.5"
@@ -152,6 +152,11 @@ criteria = "safe-to-deploy"
 [[exemptions.flagset]]
 version = "0.4.7"
 criteria = "safe-to-deploy"
+
+[[exemptions.form_urlencoded]]
+version = "1.2.3"
+criteria = "safe-to-deploy"
+notes = "2026-12-03: transitive bump pulled by url 2.5.9 (RUSTSEC-2026-0592 fix)"
 
 [[exemptions.futures-task]]
 version = "0.3.34"
@@ -374,8 +379,9 @@ version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.pin-project-lite]]
-version = "0.2.17"
+version = "0.2.19"
 criteria = "safe-to-deploy"
+notes = "2026-12-03: replaces yanked pin-project-lite 0.2.17"
 
 [[exemptions.potential_utf]]
 version = "0.1.6"
@@ -662,8 +668,9 @@ version = "1.0.27"
 criteria = "safe-to-deploy"
 
 [[exemptions.url]]
-version = "2.5.8"
+version = "2.5.9"
 criteria = "safe-to-deploy"
+notes = "2026-12-03: security upgrade fixing RUSTSEC-2026-0592 (nested blob: URL stack overflow)"
 
 [[exemptions.uuid]]
 version = "1.29.1"
@@ -800,10 +807,6 @@ criteria = "safe-to-deploy"
 [[exemptions.winnow]]
 version = "1.0.5"
 criteria = "safe-to-run"
-
-[[exemptions.winrm-rs]]
-version = "3.0.0"
-criteria = "safe-to-deploy"
 
 [[exemptions.wiremock]]
 version = "0.6.5"

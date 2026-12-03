@@ -125,26 +125,76 @@ async fn exchange(
         .map_err(|e| round.bad_base64(&e))
 }
 
-/// Extract the CredSSP token from the WWW-Authenticate header (handles
-/// `CredSSP <b64>` possibly mixed with other schemes).
+/// Split an HTTP challenge list (`WWW-Authenticate`) on commas outside
+/// quoted-strings, honoring `\` escapes (RFC 9110 §5.6.4, §11.6.1).
+fn split_top_level_commas(input: &str) -> impl Iterator<Item = &str> {
+    let mut rest = input;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for (idx, ch) in rest.char_indices() {
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = false;
+                }
+            } else if ch == '"' {
+                in_quotes = true;
+            } else if ch == ',' {
+                let (segment, after_comma) = rest.split_at_checked(idx).unwrap_or((rest, ""));
+                rest = after_comma.strip_prefix(',').unwrap_or_default();
+                return Some(segment);
+            }
+        }
+        done = true;
+        Some(rest)
+    })
+}
+
+/// Extract the CredSSP token from a `WWW-Authenticate` header value
+/// (RFC 9110 §11.6.1 / §11.2 / §5.6.4).
+///
+/// Matches the `CredSSP` scheme (ASCII case-insensitive) only at top-level
+/// challenge boundaries outside quoted-strings, requires `1*SP` after the
+/// scheme, skips empty tokens and `CredSSP = ...` auth-params, and returns the
+/// token up to whitespace or `,`.
 pub(crate) fn extract_credssp_token_str(www_auth: &str) -> Option<String> {
-    // ASCII-only case folding keeps every byte offset of `www_auth` valid:
-    // `to_uppercase` can change the byte length of non-ASCII characters
-    // (`ɐ` is 2 bytes, `Ɐ` is 3), so its offsets would slice the original
-    // off a character boundary and panic.
-    const SCHEME: &[u8] = b"CREDSSP ";
-    let pos = www_auth
-        .as_bytes()
-        .windows(SCHEME.len())
-        .position(|w| w.eq_ignore_ascii_case(SCHEME))?;
-    // The match is ASCII and ends with a space, so both its start and its
-    // end are char boundaries.
-    let after = www_auth.get(pos..)?.get(SCHEME.len()..)?;
-    let token: String = after
-        .chars()
-        .take_while(|c| !c.is_whitespace() && *c != ',')
-        .collect();
-    if token.is_empty() { None } else { Some(token) }
+    const SCHEME: &str = "CredSSP";
+    for segment in split_top_level_commas(www_auth) {
+        let trimmed = segment.trim_start_matches([' ', '\t']);
+        // `SCHEME` is pure ASCII, so any valid match splits cleanly on a
+        // UTF-8 char boundary at `SCHEME.len()`.
+        let Some((prefix, rest)) = trimmed.split_at_checked(SCHEME.len()) else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case(SCHEME) {
+            continue;
+        }
+        // RFC 9110 §11.2: `auth-scheme 1*SP token68`.
+        let Some(after_sp) = rest.strip_prefix(' ') else {
+            continue;
+        };
+        let after_sp = after_sp.trim_start_matches(' ');
+        // Skip auth-param form `CredSSP = <value>` (BWS "=").
+        if after_sp.starts_with('=') {
+            continue;
+        }
+        let token_end = after_sp
+            .find(|c: char| c.is_whitespace() || c == ',')
+            .unwrap_or(after_sp.len());
+        let token = after_sp.get(..token_end).unwrap_or_default();
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
+    }
+    None
 }
 
 /// Call after a handshake round's status and token checks, only when another round follows.
@@ -247,6 +297,19 @@ fn refuse_error_code(answer: &asn1::TsRequest) -> Result<(), WinrmError> {
     })
 }
 
+/// Reject a server `TSRequest` advertising a CredSSP version below
+/// [`CREDSSP_VERSION`]: this client unconditionally sends v6 `clientNonce`
+/// and SHA-256 `pubKeyAuth` (MS-CSSP §3.1.5.1).
+fn check_server_version(answer: &asn1::TsRequest) -> Result<(), WinrmError> {
+    if answer.version < CREDSSP_VERSION {
+        return Err(WinrmError::Protocol(format!(
+            "CredSSP: unsupported server version {} (minimum required: {CREDSSP_VERSION})",
+            answer.version
+        )));
+    }
+    Ok(())
+}
+
 /// The NTLM challenge in the server's answer to the negotiate round: the raw
 /// Type 2, which the MIC of the Type 3 covers, and its fields, checked.
 fn server_challenge(
@@ -258,6 +321,7 @@ fn server_challenge(
         "CredSSP version negotiation"
     );
     refuse_error_code(&answer)?;
+    check_server_version(&answer)?;
     let spnego = answer
         .nego_token
         .ok_or_else(|| WinrmError::Protocol("CredSSP: no negoToken from server".into()))?;
@@ -271,7 +335,7 @@ fn server_challenge(
 /// The `SubjectPublicKey` of the certificate `cert_der`: the contents of its
 /// bit string (a PKCS#1 `RSAPublicKey` for an RSA certificate), which is what
 /// `pubKeyAuth` is computed over (MS-CSSP 2.2.2.5).
-fn subject_public_key(cert_der: &[u8]) -> Result<Vec<u8>, WinrmError> {
+pub(crate) fn subject_public_key(cert_der: &[u8]) -> Result<Vec<u8>, WinrmError> {
     use x509_cert::der::Decode;
     // As the other failures of that certificate (`credssp/tls.rs`): the
     // server did not show a key the delegation can be bound to.
@@ -413,6 +477,7 @@ fn verify_server_proof(
     binding: &KeyBinding,
 ) -> Result<(), WinrmError> {
     refuse_error_code(&answer)?;
+    check_server_version(&answer)?;
     // The client sent a mechListMIC with its last SPNEGO token, so RFC 4178
     // §5 c) case I requires the server's final token to answer with its own
     // and with accept-completed. MS-SPNG <8> makes the mechListMIC
@@ -575,9 +640,13 @@ mod tests {
     #[test]
     fn extract_credssp_token_str_survives_non_ascii_before_the_scheme() {
         assert_eq!(
-            extract_credssp_token_str("ɐ CredSSP éé"),
+            extract_credssp_token_str("ɐ, CredSSP éé"),
             Some("éé".to_string())
         );
+        // Without a comma boundary, `CredSSP` is not at a scheme boundary.
+        assert_eq!(extract_credssp_token_str("ɐ CredSSP éé"), None);
+        // 8 bytes of 2-byte UTF-8 chars: byte 7 splits the 4th `ɐ`, must not panic.
+        assert_eq!(extract_credssp_token_str("ɐɐɐɐ"), None);
         assert_eq!(
             extract_credssp_token_str("ɐɐɐɐ, CredSSP QUJD, Basic"),
             Some("QUJD".to_string())
@@ -589,6 +658,110 @@ mod tests {
     fn extract_credssp_token_str_returns_none_when_no_token() {
         assert_eq!(extract_credssp_token_str("Negotiate, Basic"), None);
         assert_eq!(extract_credssp_token_str("CredSSP "), None);
+        assert_eq!(extract_credssp_token_str("CredSSP"), None);
+    }
+
+    #[test]
+    fn extract_credssp_token_str_ignores_quoted_strings_and_escapes() {
+        assert_eq!(
+            extract_credssp_token_str(r#"Basic realm="Use CredSSP auth", CredSSP YWJj"#),
+            Some("YWJj".to_string())
+        );
+        assert_eq!(
+            extract_credssp_token_str(r#"Basic realm="Use CredSSP auth""#),
+            None
+        );
+        assert_eq!(
+            extract_credssp_token_str(
+                r#"Basic realm="Use \"CredSSP fake\", CredSSP also", CredSSP YWJj"#
+            ),
+            Some("YWJj".to_string())
+        );
+        // Escaped trailing backslash before closing quote: `\\` is a literal `\`,
+        // so the following `"` closes the quoted-string.
+        assert_eq!(
+            extract_credssp_token_str(r#"Basic realm="trail\\", CredSSP YWJj"#),
+            Some("YWJj".to_string())
+        );
+        // Unclosed quote swallows the rest of the header.
+        assert_eq!(
+            extract_credssp_token_str(r#"Basic realm="unclosed, CredSSP YWJj"#),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_credssp_token_str_enforces_scheme_boundaries() {
+        assert_eq!(extract_credssp_token_str("NotCredSSP YWJj"), None);
+        assert_eq!(extract_credssp_token_str("CredSSP2 YWJj"), None);
+        assert_eq!(extract_credssp_token_str("Basic CredSSP YWJj"), None);
+        assert_eq!(extract_credssp_token_str("CredSSP=YWJj"), None);
+        assert_eq!(
+            extract_credssp_token_str("CredSSP = YWJj, CredSSP QUJD"),
+            Some("QUJD".to_string())
+        );
+        assert_eq!(
+            extract_credssp_token_str("\t CredSSP YWJj"),
+            Some("YWJj".to_string())
+        );
+        assert_eq!(
+            extract_credssp_token_str(", , CredSSP YWJj"),
+            Some("YWJj".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_credssp_token_str_handles_multiple_spaces_and_empty_tokens() {
+        assert_eq!(
+            extract_credssp_token_str("CredSSP   YWJj"),
+            Some("YWJj".to_string())
+        );
+        assert_eq!(
+            extract_credssp_token_str("Negotiate,   CredSSP    YWJj== , Basic"),
+            Some("YWJj==".to_string())
+        );
+        assert_eq!(
+            extract_credssp_token_str("CredSSP , CredSSP YWJj"),
+            Some("YWJj".to_string())
+        );
+        assert_eq!(
+            extract_credssp_token_str("CredSSP, CredSSP YWJj"),
+            Some("YWJj".to_string())
+        );
+        assert_eq!(
+            extract_credssp_token_str("CredSSP    , CredSSP YWJj"),
+            Some("YWJj".to_string())
+        );
+    }
+
+    #[test]
+    fn server_challenge_rejects_credssp_version_below_six() {
+        for version in [0, 2, 3, 4, 5] {
+            let ts = asn1::TsRequest {
+                version,
+                nego_token: None,
+                auth_info: None,
+                pub_key_auth: None,
+                error_code: None,
+                client_nonce: None,
+            };
+            let err = server_challenge(ts).unwrap_err();
+            assert!(
+                matches!(&err, WinrmError::Protocol(m) if m.contains("unsupported server version")),
+                "version {version}: {err:?}"
+            );
+        }
+        for version in [6, 7] {
+            let ts = asn1::TsRequest {
+                version,
+                nego_token: None,
+                auth_info: None,
+                pub_key_auth: None,
+                error_code: None,
+                client_nonce: None,
+            };
+            assert!(check_server_version(&ts).is_ok(), "version {version}");
+        }
     }
 
     /// The final response a reader gives for `bytes`.

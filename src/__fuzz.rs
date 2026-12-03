@@ -755,6 +755,13 @@ pub fn credssp_extract_token(www_auth: &str) -> Option<String> {
     crate::auth::credssp::extract_credssp_token_str(www_auth)
 }
 
+/// Extract the `SubjectPublicKey` bytes from a DER-encoded X.509 certificate
+/// via the production `x509-cert` path (`auth/credssp/handshake.rs`).
+#[cfg(feature = "credssp")]
+pub fn credssp_subject_public_key(cert_der: &[u8]) -> Result<Vec<u8>, String> {
+    crate::auth::credssp::subject_public_key(cert_der).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

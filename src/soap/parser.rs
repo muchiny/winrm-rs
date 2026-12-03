@@ -47,6 +47,7 @@ use crate::error::{SoapError, quote_server_text};
 /// Each Receive poll may return partial output. Callers should accumulate
 /// [`stdout`](Self::stdout) and [`stderr`](Self::stderr) across polls and
 /// stop when [`done`](Self::done) is `true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiveOutput {
     /// Decoded stdout bytes from this poll (may be empty).
     pub stdout: Vec<u8>,

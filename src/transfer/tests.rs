@@ -1159,6 +1159,400 @@ fn replace_local_file_accepts_a_long_destination_name() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Basic-auth HTTP client aimed at a local wiremock `port`.
+fn transfer_test_client(port: u16) -> WinrmClient {
+    let config = crate::config::WinrmConfig {
+        port: Some(port),
+        auth_method: crate::config::AuthMethod::Basic,
+        encryption: crate::config::EncryptionMode::Never,
+        operation_timeout_secs: 2,
+        ..crate::config::WinrmConfig::http()
+    };
+    WinrmClient::new(config, crate::config::WinrmCredentials::new("u", "p", "")).unwrap()
+}
+
+/// Mount Create, Command, Receive (with optional delay and stdout), Signal, and
+/// Delete responders on `server`.
+async fn mount_transfer_mocks(
+    server: &wiremock::MockServer,
+    stdout_b64: &str,
+    receive_delay: Option<Duration>,
+) {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SIGNAL,
+    };
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, ResponseTemplate};
+
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_CREATE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r"<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>TR-SHELL</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        ))
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_COMMAND))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r"<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>TR-CMD</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+        ))
+        .mount(server)
+        .await;
+
+    let stream = if stdout_b64.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<rsp:Stream Name="stdout" CommandId="TR-CMD">{stdout_b64}</rsp:Stream>"#)
+    };
+    let receive_body = format!(
+        r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+            {stream}
+            <rsp:CommandState CommandId="TR-CMD" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                <rsp:ExitCode>0</rsp:ExitCode>
+            </rsp:CommandState>
+        </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+    );
+    let mut receive_resp = ResponseTemplate::new(200).set_body_string(receive_body);
+    if let Some(delay) = receive_delay {
+        receive_resp = receive_resp.set_delay(delay);
+    }
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_RECEIVE))
+        .respond_with(receive_resp)
+        .mount(server)
+        .await;
+
+    for action in [ACTION_SIGNAL, ACTION_DELETE] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(action))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn new_transfer_entry_points_apply_remote_path_policy_first() {
+    let server = wiremock::MockServer::start().await;
+    let client = transfer_test_client(server.address().port());
+    let local = Path::new("/nonexistent/winrm-rs");
+    let remote = "//h/s/f";
+
+    let results = [
+        (
+            "upload_file_with_timeout",
+            client
+                .upload_file_with_timeout("127.0.0.1", local, remote, Duration::from_secs(5))
+                .await,
+        ),
+        (
+            "upload_file_with_cancel",
+            client
+                .upload_file_with_cancel(
+                    "127.0.0.1",
+                    local,
+                    remote,
+                    crate::CancellationToken::new(),
+                )
+                .await,
+        ),
+        (
+            "download_file_with_cancel",
+            client
+                .download_file_with_cancel(
+                    "127.0.0.1",
+                    remote,
+                    local,
+                    crate::CancellationToken::new(),
+                )
+                .await,
+        ),
+    ];
+    for (name, result) in results {
+        match result {
+            Err(WinrmError::Transfer(TransferError::RemotePath(m))) => {
+                assert!(m.contains("RemotePathPolicy::LocalDrive"), "{name}: {m}");
+            }
+            other => panic!("{name}: expected Transfer(RemotePath), got {other:?}"),
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn transfer_with_cancel_honours_pre_cancelled_token() {
+    let server = wiremock::MockServer::start().await;
+    let client = transfer_test_client(server.address().port());
+    let token = crate::CancellationToken::new();
+    token.cancel();
+
+    let missing = Path::new("/nonexistent/winrm-rs-cancelled");
+    let up = client
+        .upload_file_with_cancel("127.0.0.1", missing, r"C:\temp\a.bin", token.clone())
+        .await;
+    assert!(matches!(up, Err(WinrmError::Cancelled)), "{up:?}");
+
+    let down = client
+        .download_file_with_cancel("127.0.0.1", r"C:\temp\a.bin", missing, token)
+        .await;
+    assert!(matches!(down, Err(WinrmError::Cancelled)), "{down:?}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn upload_file_with_timeout_zero_returns_timeout_without_sending() {
+    let server = wiremock::MockServer::start().await;
+    let client = transfer_test_client(server.address().port());
+    let missing = Path::new("/nonexistent/winrm-rs-zero");
+    let err = client
+        .upload_file_with_timeout("127.0.0.1", missing, r"C:\temp\a.bin", Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WinrmError::Timeout(1)), "{err:?}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn upload_file_with_timeout_succeeds_and_closes_shell() {
+    use crate::soap::namespaces::ACTION_DELETE;
+
+    let server = wiremock::MockServer::start().await;
+    mount_transfer_mocks(&server, "", None).await;
+
+    let dir = test_dir("upload-timeout-ok");
+    let local = dir.join("payload.txt");
+    std::fs::write(&local, b"timed upload payload").unwrap();
+
+    let client = transfer_test_client(server.address().port());
+    let n = client
+        .upload_file_with_timeout(
+            "127.0.0.1",
+            &local,
+            r"C:\temp\payload.txt",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 20);
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains(ACTION_DELETE)),
+        "upload shell was not deleted"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn upload_file_with_timeout_expires_and_deletes_shell() {
+    use crate::soap::namespaces::ACTION_DELETE;
+
+    let server = wiremock::MockServer::start().await;
+    mount_transfer_mocks(&server, "", Some(Duration::from_secs(5))).await;
+
+    let dir = test_dir("upload-timeout-exp");
+    let local = dir.join("payload.txt");
+    std::fs::write(&local, b"slow upload").unwrap();
+
+    let client = transfer_test_client(server.address().port());
+    let err = client
+        .upload_file_with_timeout(
+            "127.0.0.1",
+            &local,
+            r"C:\temp\payload.txt",
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WinrmError::Timeout(1)), "{err:?}");
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains(ACTION_DELETE)),
+        "upload shell was not deleted on timeout"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn upload_file_with_cancel_succeeds_and_cancels_in_flight() {
+    use crate::soap::namespaces::ACTION_DELETE;
+
+    // Happy path.
+    let ok_server = wiremock::MockServer::start().await;
+    mount_transfer_mocks(&ok_server, "", None).await;
+    let dir = test_dir("upload-cancel");
+    let local = dir.join("payload.txt");
+    std::fs::write(&local, b"cancelable").unwrap();
+
+    let ok_client = transfer_test_client(ok_server.address().port());
+    let n = ok_client
+        .upload_file_with_cancel(
+            "127.0.0.1",
+            &local,
+            r"C:\temp\payload.txt",
+            crate::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 10);
+
+    // Mid-upload cancellation deletes the shell.
+    let slow_server = wiremock::MockServer::start().await;
+    mount_transfer_mocks(&slow_server, "", Some(Duration::from_secs(5))).await;
+    let slow_client = transfer_test_client(slow_server.address().port());
+    let token = crate::CancellationToken::new();
+    let trigger = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        trigger.cancel();
+    });
+
+    let err = slow_client
+        .upload_file_with_cancel("127.0.0.1", &local, r"C:\temp\payload.txt", token)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WinrmError::Cancelled), "{err:?}");
+    let requests = slow_server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains(ACTION_DELETE)),
+        "upload shell was not deleted on cancel"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn download_file_with_cancel_succeeds_and_cancels_in_flight() {
+    use crate::soap::namespaces::ACTION_DELETE;
+
+    let dir = test_dir("download-cancel");
+    let payload = b"downloaded via cancelable call";
+    // Happy path.
+    let ok_server = wiremock::MockServer::start().await;
+    let encoded_stdout = B64.encode(B64.encode(payload));
+    mount_transfer_mocks(&ok_server, &encoded_stdout, None).await;
+
+    let ok_dest = dir.join("ok.bin");
+    let ok_client = transfer_test_client(ok_server.address().port());
+    let n = ok_client
+        .download_file_with_cancel(
+            "127.0.0.1",
+            r"C:\temp\ok.bin",
+            &ok_dest,
+            crate::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, u64::try_from(payload.len()).unwrap());
+    assert_eq!(std::fs::read(&ok_dest).unwrap(), payload);
+
+    // Mid-download cancellation deletes the shell and writes no local file.
+    let slow_server = wiremock::MockServer::start().await;
+    mount_transfer_mocks(&slow_server, &encoded_stdout, Some(Duration::from_secs(5))).await;
+    let slow_dest = dir.join("cancelled.bin");
+    let slow_client = transfer_test_client(slow_server.address().port());
+    let token = crate::CancellationToken::new();
+    let trigger = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        trigger.cancel();
+    });
+
+    let err = slow_client
+        .download_file_with_cancel("127.0.0.1", r"C:\temp\ok.bin", &slow_dest, token)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WinrmError::Cancelled), "{err:?}");
+    assert!(!slow_dest.exists());
+    let requests = slow_server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains(ACTION_DELETE)),
+        "download shell was not deleted on cancel"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn upload_and_download_emit_debug_tracing_spans() {
+    let server = wiremock::MockServer::start().await;
+    let payload = b"traced";
+    let encoded_stdout = B64.encode(B64.encode(payload));
+    mount_transfer_mocks(&server, &encoded_stdout, None).await;
+
+    let dir = test_dir("transfer-tracing");
+    let src = dir.join("in.bin");
+    let dst = dir.join("out.bin");
+    std::fs::write(&src, payload).unwrap();
+
+    let client = transfer_test_client(server.address().port());
+    client
+        .upload_file("127.0.0.1", &src, r"C:\temp\traced-up.bin")
+        .await
+        .unwrap();
+    client
+        .download_file("127.0.0.1", r"C:\temp\traced-down.bin", &dst)
+        .await
+        .unwrap();
+
+    assert!(logs_contain("upload_file"));
+    assert!(logs_contain("traced-up.bin"));
+    assert!(logs_contain("download_file"));
+    assert!(logs_contain("traced-down.bin"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// If `stop` becomes ready just as `read_local` wins its biased select (or
+/// before `open_shell` has ever been polled), no `Create` request is sent.
+#[tokio::test]
+async fn upload_file_until_does_not_create_shell_if_stopped_after_local_read() {
+    let server = wiremock::MockServer::start().await;
+    mount_transfer_mocks(&server, "", None).await;
+
+    let dir = test_dir("upload-stop-after-read");
+    let local = dir.join("payload.txt");
+    std::fs::write(&local, b"never send after stop").unwrap();
+    let client = transfer_test_client(server.address().port());
+
+    // Poll 1: pre-read_local check; poll 2: while read_local is pending (or
+    // post-read_local if read_local finished synchronously); poll 3:
+    // post-read_local check (or open_shell select before open is polled).
+    // None of them may send a Create request.
+    for trigger_at in 1..=3_u8 {
+        let mut polls = 0_u8;
+        let stop = std::future::poll_fn(move |_cx| {
+            polls += 1;
+            if polls >= trigger_at {
+                Poll::Ready(WinrmError::Cancelled)
+            } else {
+                Poll::Pending
+            }
+        });
+        let err = client
+            .upload_file_until("127.0.0.1", &local, r"C:\temp\payload.txt", stop, true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, WinrmError::Cancelled),
+            "trigger_at={trigger_at}: {err:?}"
+        );
+    }
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "Create must not be sent after stop became ready"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The transfer scripts, run by the PowerShell they are written for. Windows
 /// only: the Windows test job of CI is where these run.
 #[cfg(windows)]

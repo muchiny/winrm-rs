@@ -58,17 +58,16 @@ struct AuthConn {
     http: reqwest::Client,
     /// Certificates this client's verifier accepted (HTTPS). TLS session
     /// resumption is off, so every new connection of this client is
-    /// verified. Once [`Self::gate`] is locked (after the handshake has
-    /// completed) the client opens no new connection; while it is open (the
-    /// handshake legs, such as the Kerberos-over-HTTPS probe and AP-REQ, or
-    /// NTLM over TLS, which never locks it) it may open several, so the
-    /// record is trusted only while it holds a single certificate. Used for
-    /// channel binding when the response does not report its TLS details
-    /// (connections through a proxy).
+    /// verified. Once [`Self::gate`] is locked (after NTLM Type 2 or after
+    /// Kerberos `establish`) the client opens no new connection; while it is
+    /// open (the Kerberos-over-HTTPS probe and AP-REQ, or before NTLM Type 2)
+    /// it may open several, so the record is trusted only while it holds a
+    /// single certificate. Used for channel binding when the response does not
+    /// report its TLS details (connections through a proxy).
     cert: Option<CertHandle>,
-    /// Gate on the client's connector: open during the handshake, locked
-    /// once it has completed, after which the client opens no new
-    /// connection (see [`ConnGate`]).
+    /// Gate on the client's connector: open until the connection is bound
+    /// (after NTLM Type 2, or after Kerberos `establish`), locked from then
+    /// on so the client opens no new connection (see [`ConnGate`]).
     gate: Option<Arc<ConnGate>>,
     /// Sealing session (sealed connections only).
     session: Option<Sealer>,
@@ -92,7 +91,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// single idle slot from the authenticated one. Once the dedicated
 /// connection is authenticated, the gate is locked, so the request waits for
 /// the authenticated connection instead.
-struct ConnGate {
+pub(crate) struct ConnGate {
     locked: AtomicBool,
     /// How long a refused connect waits before failing, so that the pool
     /// checkout wins when the authenticated connection comes back.
@@ -109,7 +108,7 @@ impl ConnGate {
     }
 
     /// Refuse every later connect of this client.
-    fn lock(&self) {
+    pub(crate) fn lock(&self) {
         self.locked.store(true, Ordering::SeqCst);
     }
 
@@ -131,6 +130,25 @@ impl std::fmt::Display for ConnGateRefused {
 }
 
 impl std::error::Error for ConnGateRefused {}
+
+/// Whether `err`, or an error it wraps, is a [`ConnGateRefused`].
+pub(crate) fn is_conn_gate_refused(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(e) = current {
+        if e.is::<ConnGateRefused>() {
+            return true;
+        }
+        if let Some(inner) = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            && is_conn_gate_refused(inner)
+        {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
 
 /// `tower` layer putting a [`ConnGate`] in front of a client's connector.
 #[derive(Clone)]
@@ -230,6 +248,11 @@ const MAX_KDC_IN_FLIGHT: usize = 32;
 /// [`MAX_CONNS_PER_HOST`]).
 const MAX_CONNS_IN_FLIGHT_TOTAL: usize = 128;
 
+/// Error when CredSSP is selected without the `credssp` feature enabled.
+#[cfg(not(feature = "credssp"))]
+const CREDSSP_FEATURE_REQUIRED: &str =
+    "CredSSP authentication requires the `credssp` cargo feature";
+
 /// The construction error of a CredSSP client with `accept_invalid_certs`.
 const CREDSSP_UNAUTHENTICATED_TLS: &str = "CredSSP refuses accept_invalid_certs = true. Set it \
      to false and either pin the listener certificate with pin_server_certificate_sha256 or \
@@ -319,10 +342,11 @@ impl Route {
     /// Whether a request on this route runs on a dedicated connection, and
     /// so first takes a connection slot.
     fn needs_conn_slot(self) -> bool {
-        matches!(
-            self,
-            Route::Sealed | Route::NtlmOverTls | Route::KerberosOverTls | Route::CredSsp
-        )
+        match self {
+            Route::Sealed | Route::NtlmOverTls | Route::KerberosOverTls => true,
+            Route::CredSsp => cfg!(feature = "credssp"),
+            Route::Basic | Route::Certificate | Route::NtlmPlain | Route::KerberosPlain => false,
+        }
     }
 }
 
@@ -410,8 +434,8 @@ fn method_name(method: &AuthMethod) -> &'static str {
 }
 
 /// Check that an answer on a dedicated connection came over a connection
-/// presenting the certificate pinned in its verifier (Kerberos over TLS),
-/// if one is pinned. The pinned verifier already refuses any other
+/// presenting the certificate pinned in its verifier (Kerberos or NTLM over
+/// TLS), if one is pinned. The pinned verifier already refuses any other
 /// certificate at the handshake; this re-checks it on the answer.
 fn check_pinned_certificate(
     resp: &reqwest::Response,
@@ -424,7 +448,7 @@ fn check_pinned_certificate(
         Ok(())
     } else {
         Err(WinrmError::Authentication(
-            "Kerberos over TLS: the answer did not come over a connection presenting the \
+            "TLS channel binding: the answer did not come over a connection presenting the \
              certificate the authentication was bound to; refusing it"
                 .into(),
         ))
@@ -1271,22 +1295,20 @@ impl HttpTransport {
     /// [`SoapError::ParseError`]: crate::error::SoapError::ParseError
     #[tracing::instrument(
         level = "debug",
-        skip(self, host, body, slot),
+        skip(self, route, host, url, body, slot),
         fields(host = %log_host(host))
     )]
     async fn send_soap(
         &self,
+        route: Route,
         host: &str,
+        url: &str,
         body: String,
         slot: Option<SlotGuard>,
     ) -> Result<String, WinrmError> {
-        let route = self.route();
         let slot = slot.filter(|_| route.needs_conn_slot());
-        let url = self
-            .checked_endpoint(host)
-            .inspect_err(|e| debug!(error = %e, "request not sent: host refused"))?;
         debug!(
-            url = %crate::error::quote_server_text(&url, 256),
+            url = %crate::error::quote_server_text(url, 256),
             "sending WinRM SOAP request"
         );
         if self.log_soap_bodies {
@@ -1297,7 +1319,7 @@ impl HttpTransport {
 
         #[cfg(feature = "kerberos")]
         if matches!(self.config.auth_method, AuthMethod::Kerberos) {
-            self.kerberos_proxy_probe(&url).await?;
+            self.kerberos_proxy_probe(url).await?;
         }
 
         // The exchange is on the heap, one allocation per request. Left in
@@ -1305,7 +1327,7 @@ impl HttpTransport {
         // method in use: the largest route (CredSSP, several kilobytes) sets
         // its size, and each wrapper above (deadline, cleanup) holds it once
         // more, up to 30 kB for the future of `run_powershell`.
-        let response_text = Box::pin(self.exchange(route, host, &url, body, slot)).await?;
+        let response_text = Box::pin(self.exchange(route, host, url, body, slot)).await?;
 
         if self.log_soap_bodies {
             trace!(target: "winrm_rs::wire", response = %response_text, "SOAP response body");
@@ -1386,9 +1408,7 @@ impl HttpTransport {
                 auth.send_authenticated(&self.http, url, body).await
             }
             #[cfg(not(feature = "credssp"))]
-            Route::CredSsp => Err(WinrmError::Config(
-                "CredSSP authentication requires the `credssp` cargo feature".into(),
-            )),
+            Route::CredSsp => Err(WinrmError::Config(CREDSSP_FEATURE_REQUIRED.into())),
         }
     }
 
@@ -1746,10 +1766,11 @@ impl HttpTransport {
     /// dropped and a new one authenticated, once; a server that closes again
     /// cannot carry sealed messages and gets an error.
     ///
-    /// The connection's [`ConnGate`] stays open through the handshake (the
-    /// Kerberos-over-HTTPS probe and AP-REQ legitimately use two
-    /// connections) and is locked once it has completed: from then on the
-    /// client opens no new connection.
+    /// For NTLM the connection's [`ConnGate`] is locked right after Type 2
+    /// succeeds and before Type 3 is sent; for Kerberos it stays open through
+    /// the probe and AP-REQ (which legitimately use two connections) and is
+    /// locked once `establish` completes. From then on the client opens no
+    /// new connection.
     ///
     /// The whole handshake, retry included, is bounded by `budget`: a slower
     /// one fails with [`WinrmError::Timeout`], and nothing has been sent at
@@ -1766,7 +1787,7 @@ impl HttpTransport {
             for _ in 0..2 {
                 let mut conn = self.new_conn(host)?;
                 let (session, closing) = self
-                    .sealing_handshake(&conn.http, conn.cert.as_ref(), url)
+                    .sealing_handshake(&conn.http, conn.cert.as_ref(), conn.gate.as_deref(), url)
                     .await?;
                 if closing {
                     debug!(
@@ -1793,20 +1814,22 @@ impl HttpTransport {
     }
 
     /// The handshake of [`Self::open_authenticated_conn`] on the dedicated client
-    /// `http` (with `cert`, its verifier's record): the sealing session, and
-    /// whether the server announced `Connection: close`. (Takes the fields,
-    /// not the connection: a Kerberos context is `Send` but not `Sync`.)
+    /// `http` (with `cert`, its verifier's record, and `gate`, locked before
+    /// NTLM Type 3): the sealing session, and whether the server announced
+    /// `Connection: close`. (Takes the fields, not the connection: a Kerberos
+    /// context is `Send` but not `Sync`.)
     async fn sealing_handshake(
         &self,
         http: &reqwest::Client,
         cert: Option<&CertHandle>,
+        gate: Option<&ConnGate>,
         url: &str,
     ) -> Result<(Sealer, bool), WinrmError> {
         match self.config.auth_method {
             AuthMethod::Ntlm => {
                 let (session_key, closing) = self
                     .ntlm_auth_for(url)
-                    .authenticate(http, cert, url)
+                    .authenticate(http, cert, gate, url)
                     .await?;
                 Ok((
                     Sealer::Ntlm(SealingSession::boxed_from_auth(&session_key)),
@@ -2097,7 +2120,11 @@ impl HttpTransport {
     /// handshake per request whose Type 3 carries the body and a channel
     /// binding token computed from the certificate of the connection that
     /// carried the challenge. Runs on a dedicated connection (see
-    /// [`AuthConn`]), so that certificate is known even through a proxy.
+    /// [`AuthConn`]), so that certificate is known even through a proxy; its
+    /// verifier is pinned to that certificate and its [`ConnGate`] is locked
+    /// right before Type 3 so no second connection can be opened mid-handshake.
+    /// A connection whose answer announced `Connection: close` is not returned
+    /// to the pool.
     async fn send_ntlm_over_tls(
         &self,
         host: &str,
@@ -2106,18 +2133,45 @@ impl HttpTransport {
         slot: SlotGuard,
     ) -> Result<String, WinrmError> {
         let _slot = slot;
-        let conn = match self.take_conn(host, false) {
-            Some(conn) => conn,
-            None => self.new_conn(host)?,
+        let (mut conn, reused) = match self.take_conn(host, false) {
+            Some(conn) => (conn, true),
+            None => (self.new_conn(host)?, false),
         };
-        let result = self
-            .ntlm_auth()
-            .send_with_binding(&conn.http, conn.cert.as_ref(), url, body)
+        let auth = self.ntlm_auth();
+        let mut result = auth
+            .send_with_binding(
+                &conn.http,
+                conn.cert.as_ref(),
+                conn.gate.as_deref(),
+                url,
+                body,
+            )
             .await;
-        if matches!(result, Ok(_) | Err(WinrmError::Soap(_))) {
-            self.return_conn(conn);
+        // If a pooled connection died while idle (its locked gate refused a
+        // connect during Type 1, before anything was sent), open a fresh
+        // dedicated connection once. Mid-handshake drops return
+        // `WinrmError::Connection` (not retryable) and are never retried.
+        if reused && matches!(&result, Err(e) if Self::is_retryable(e)) {
+            debug!(
+                method = "NTLM",
+                "reused NTLM-over-TLS connection is gone and nothing was sent; opening a new one"
+            );
+            drop(conn);
+            conn = self.new_conn(host)?;
+            result = auth
+                .send_with_binding(
+                    &conn.http,
+                    conn.cert.as_ref(),
+                    conn.gate.as_deref(),
+                    url,
+                    body,
+                )
+                .await;
         }
-        result
+        let (reply, closing) = result?;
+        conn.closing = closing;
+        self.return_conn(conn);
+        reply.into_result()
     }
 
     /// Whether `err` may be retried by [`Self::send_soap_with_retry`]: only
@@ -2171,12 +2225,18 @@ impl HttpTransport {
         lane: Lane,
     ) -> Result<String, WinrmError> {
         let body = crate::soap::envelope::with_session_id(&body, &self.session_id);
-        // An invalid host fails here, before the hook: nothing could be sent.
-        if let Err(e) = validate_host(host) {
+        // An invalid host, or a host sharing the name of an `https://` proxy
+        // whose verification would bypass a pin or certificate check, fails
+        // here before taking a slot or consulting `before_send`: nothing
+        // could be sent.
+        let url = self.checked_endpoint(host).inspect_err(|e| {
             debug!(host = %log_host(host), error = %e, "request not sent: host refused");
-            return Err(e);
-        }
+        })?;
         let route = self.route();
+        #[cfg(not(feature = "credssp"))]
+        if matches!(route, Route::CredSsp) {
+            return Err(WinrmError::Config(CREDSSP_FEATURE_REQUIRED.into()));
+        }
         let action = crate::soap::envelope::request_action(&body).unwrap_or("");
         let kind = RequestKind::from_action(action);
         let max = self.config.max_retries;
@@ -2192,14 +2252,14 @@ impl HttpTransport {
             } else {
                 None
             };
-            // `host` passed `validate_host`: it is the bare host the URL uses.
+            // `host` passed `checked_endpoint`: it is the bare host the URL uses.
             if let Some(hook) = &self.before_send
                 && !hook(&OutgoingRequest::new(host, action, kind, attempt))
             {
                 debug!(?kind, attempt, "request refused by the before_send hook");
                 return Err(WinrmError::Cancelled);
             }
-            match self.send_soap(host, body.clone(), slot).await {
+            match self.send_soap(route, host, &url, body.clone(), slot).await {
                 Ok(r) => return Ok(r),
                 Err(e) if attempt < max && Self::is_retryable(&e) => {
                     let delay = retry_delay(attempt);
@@ -2218,7 +2278,7 @@ impl HttpTransport {
                     // silent Receive poll, for one): the proxy route is not
                     // looked up for those.
                     if matches!(&e, WinrmError::Http(err) if err.is_connect()) {
-                        let proxied = self.route.proxy_for(&self.endpoint(host)).is_some();
+                        let proxied = self.route.proxy_for(&url).is_some();
                         if let Some(hint) = connect_hint(&self.config, proxied, &e) {
                             tracing::warn!(host = %log_host(host), "{hint}");
                         }

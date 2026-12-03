@@ -478,3 +478,113 @@ fn ntlm_workstation_is_stored_reduced() {
         .credentials(WinrmCredentials::new("u", "p", ""));
     assert_eq!(default.options.workstation, None);
 }
+
+/// Every credential-independent setter can be called before `.credentials(...)`
+/// and survives the typestate transition into the built client.
+#[tokio::test]
+async fn credential_independent_setters_can_be_called_before_credentials() {
+    let basic_http = || WinrmConfig {
+        port: Some(1),
+        auth_method: AuthMethod::Basic,
+        encryption: EncryptionMode::Never,
+        ..WinrmConfig::http()
+    };
+    let creds = || WinrmCredentials::new("u", "p", "");
+
+    // `before_send` before `.credentials(...)` still gates requests.
+    let client = WinrmClientBuilder::new(basic_http())
+        .before_send(|| false)
+        .credentials(creds())
+        .build()
+        .unwrap();
+    let err = client.create_shell("127.0.0.1").await.unwrap_err();
+    assert!(matches!(err, WinrmError::Cancelled), "{err:?}");
+
+    // `before_send_with` before `.credentials(...)` still gates requests.
+    let client = WinrmClientBuilder::new(basic_http())
+        .before_send_with(|req| req.host() != "127.0.0.1")
+        .credentials(creds())
+        .build()
+        .unwrap();
+    let err = client.create_shell("127.0.0.1").await.unwrap_err();
+    assert!(matches!(err, WinrmError::Cancelled), "{err:?}");
+
+    // Remaining credential-independent setters called before `.credentials(...)`.
+    let builder = WinrmClientBuilder::new(WinrmConfig::default())
+        .proxy_session_auth(ProxySessionAuth::Require)
+        .ntlm_workstation("seattle.corp.example")
+        .non_interactive_powershell(false)
+        .log_soap_bodies(true)
+        .remote_path_policy(RemotePathPolicy::Any)
+        .credentials(creds());
+    assert!(builder.log_soap_bodies);
+    let client = builder.build().unwrap();
+    assert_eq!(
+        client.transport.options().proxy_session_auth,
+        ProxySessionAuth::Require
+    );
+    assert_eq!(
+        client.transport.options().workstation,
+        Some(crate::ntlm::crypto::to_utf16le("SEATTLE"))
+    );
+    assert_eq!(client.powershell_args("E"), ["-EncodedCommand", "E"]);
+    assert_eq!(client.remote_path_policy, RemotePathPolicy::Any);
+}
+
+/// `NeedsCredentials`, `Ready`, and `WinrmClientBuilder<S>` implement `Debug`,
+/// redacting credentials, hooks, and sensitive config fields.
+#[test]
+fn builder_and_typestate_markers_implement_redacted_debug() {
+    assert_eq!(format!("{NeedsCredentials:?}"), "NeedsCredentials");
+    assert_eq!(format!("{Ready:?}"), "Ready");
+
+    let config = WinrmConfig {
+        proxy: Some(crate::SecretString::from(
+            "http://proxyuser:proxy-pw@proxy.corp:8080",
+        )),
+        env_vars: vec![("API_KEY".into(), "env-secret".into())],
+        ..WinrmConfig::default()
+    };
+
+    let unready = WinrmClientBuilder::new(config);
+    let unready_dbg = format!("{unready:?}");
+    assert!(unready_dbg.contains("WinrmClientBuilder"), "{unready_dbg}");
+    assert!(unready_dbg.contains("credentials: None"), "{unready_dbg}");
+    assert!(unready_dbg.contains("before_send: None"), "{unready_dbg}");
+    assert!(!unready_dbg.contains("proxy-pw"), "{unready_dbg}");
+    assert!(!unready_dbg.contains("env-secret"), "{unready_dbg}");
+
+    let ready = unready
+        .before_send(|| true)
+        .remote_path_policy(RemotePathPolicy::Any)
+        .log_soap_bodies(true)
+        .credentials(WinrmCredentials::new(
+            "secret-user",
+            "top-secret-pass",
+            "SECRET-DOM",
+        ));
+    let ready_dbg = format!("{ready:?}");
+    assert!(
+        ready_dbg.contains(r#"credentials: Some("<redacted>")"#),
+        "{ready_dbg}"
+    );
+    assert!(
+        ready_dbg.contains(r#"before_send: Some("<hook>")"#),
+        "{ready_dbg}"
+    );
+    assert!(ready_dbg.contains("remote_path_policy: Any"), "{ready_dbg}");
+    assert!(ready_dbg.contains("log_soap_bodies: true"), "{ready_dbg}");
+    for leaked in [
+        "secret-user",
+        "top-secret-pass",
+        "SECRET-DOM",
+        "proxy-pw",
+        "proxyuser",
+        "env-secret",
+    ] {
+        assert!(
+            !ready_dbg.contains(leaked),
+            "{leaked} leaked in {ready_dbg}"
+        );
+    }
+}

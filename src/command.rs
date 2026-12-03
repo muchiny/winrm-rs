@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 /// Streams are raw bytes; use [`String::from_utf8_lossy`] for text conversion.
 /// `stdout` and `stderr` are returned exactly as the command wrote them:
 /// sanitise them before printing them to a terminal.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
     /// Standard output bytes accumulated from all Receive polls.
     pub stdout: Vec<u8>,

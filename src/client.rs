@@ -27,8 +27,9 @@ use crate::transport::{HttpTransport, TransportOptions};
 /// handles this lifecycle automatically; the lower-level methods are available
 /// for callers that need finer control.
 ///
-/// The client is cheaply cloneable via the inner `reqwest::Client` connection
-/// pool but is **not** `Clone` itself -- create one per logical session.
+/// `WinrmClient` is **not** `Clone` (it owns a session identifier and
+/// connection pools); wrap it in an [`Arc`](std::sync::Arc) to share one
+/// client across concurrent tasks, or create one per logical session.
 ///
 /// What the client logs at each level, and what `trace` exposes, is described
 /// in the crate-level *Logging* section.
@@ -109,6 +110,17 @@ pub struct WinrmClient {
     pub(crate) transport: HttpTransport,
     /// Which `remote_path` forms the transfer methods accept.
     pub(crate) remote_path_policy: crate::transfer::RemotePathPolicy,
+}
+
+impl std::fmt::Debug for WinrmClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `WinrmConfig`'s `Debug` redacts proxy userinfo, env var values, and
+        // PEM key material; credentials and connection state are omitted.
+        f.debug_struct("WinrmClient")
+            .field("config", self.transport.config())
+            .field("remote_path_policy", &self.remote_path_policy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WinrmClient {
@@ -206,6 +218,7 @@ impl WinrmClient {
     )]
     pub async fn create_shell(&self, host: &str) -> Result<String, WinrmError> {
         let config = self.transport.config();
+        validate_shell_config(config)?;
         let envelope = soap::create_shell_request(&self.transport.endpoint(host), config);
         let response = self.transport.send_soap_with_retry(host, envelope).await?;
         soap::parse_shell_id(&response).map_err(WinrmError::Soap)
@@ -236,6 +249,8 @@ impl WinrmClient {
         creation_xml_b64: &str,
         resource_uri: &str,
     ) -> Result<Shell<'_>, WinrmError> {
+        soap::validate_xml_1_0_text("creation_xml_b64", creation_xml_b64)?;
+        soap::validate_xml_1_0_text("resource_uri", resource_uri)?;
         let config = self.transport.config();
         // The PSRP provider expects the client to propose a ShellId in the
         // Create body (as an attribute on `<rsp:Shell ShellId="…">`).
@@ -283,14 +298,36 @@ impl WinrmClient {
         command: &str,
         args: &[&str],
     ) -> Result<String, WinrmError> {
+        self.execute_command_with_uri(
+            host,
+            shell_id,
+            command,
+            args,
+            soap::namespaces::RESOURCE_URI_CMD,
+        )
+        .await
+    }
+
+    /// Execute a command in an existing remote shell under a specific
+    /// `ResourceURI`.
+    pub(crate) async fn execute_command_with_uri(
+        &self,
+        host: &str,
+        shell_id: &str,
+        command: &str,
+        args: &[&str],
+        resource_uri: &str,
+    ) -> Result<String, WinrmError> {
+        validate_command_args(command, args)?;
         let config = self.transport.config();
-        let envelope = soap::execute_command_request(
+        let envelope = soap::execute_command_request_with_uri(
             &self.transport.endpoint(host),
             shell_id,
             command,
             args,
             config.operation_timeout_secs,
             config.max_envelope_size,
+            resource_uri,
         );
         let response = self.transport.send_soap_with_retry(host, envelope).await?;
         soap::parse_command_id(&response).map_err(WinrmError::Soap)
@@ -334,7 +371,14 @@ impl WinrmClient {
         command_id: &str,
     ) -> Result<soap::ReceiveOutput, WinrmError> {
         let polled = async {
-            let response = self.receive_response(host, shell_id, command_id).await?;
+            let response = self
+                .receive_response_with_uri(
+                    host,
+                    shell_id,
+                    command_id,
+                    soap::namespaces::RESOURCE_URI_CMD,
+                )
+                .await?;
             soap::parse_receive_output(&response).map_err(WinrmError::Soap)
         }
         .await;
@@ -363,28 +407,49 @@ impl WinrmClient {
         shell_id: &str,
         command_id: &str,
     ) -> Result<soap::ReceiveOutput, WinrmError> {
+        self.receive_output_raw_with_uri(
+            host,
+            shell_id,
+            command_id,
+            soap::namespaces::RESOURCE_URI_CMD,
+        )
+        .await
+    }
+
+    /// Poll for raw command output under a specific `ResourceURI`.
+    pub(crate) async fn receive_output_raw_with_uri(
+        &self,
+        host: &str,
+        shell_id: &str,
+        command_id: &str,
+        resource_uri: &str,
+    ) -> Result<soap::ReceiveOutput, WinrmError> {
         let polled = async {
-            let response = self.receive_response(host, shell_id, command_id).await?;
+            let response = self
+                .receive_response_with_uri(host, shell_id, command_id, resource_uri)
+                .await?;
             soap::parse_receive_output_raw(&response).map_err(WinrmError::Soap)
         }
         .await;
         empty_poll_on_timeout(polled)
     }
 
-    /// Send one Receive request and return the response body.
-    async fn receive_response(
+    /// Send one Receive request under `resource_uri` and return the response body.
+    async fn receive_response_with_uri(
         &self,
         host: &str,
         shell_id: &str,
         command_id: &str,
+        resource_uri: &str,
     ) -> Result<String, WinrmError> {
         let config = self.transport.config();
-        let envelope = soap::receive_output_request(
+        let envelope = soap::receive_output_request_with_uri(
             &self.transport.endpoint(host),
             shell_id,
             command_id,
             config.operation_timeout_secs,
             config.max_envelope_size,
+            resource_uri,
         );
         self.transport.send_soap_with_retry(host, envelope).await
     }
@@ -409,11 +474,30 @@ impl WinrmClient {
         shell_id: &str,
         command_id: &str,
     ) -> Result<(), WinrmError> {
+        self.signal_terminate_with_uri(
+            host,
+            shell_id,
+            command_id,
+            soap::namespaces::RESOURCE_URI_CMD,
+        )
+        .await
+    }
+
+    /// Send a terminate signal to a running command under a specific
+    /// `ResourceURI`.
+    pub(crate) async fn signal_terminate_with_uri(
+        &self,
+        host: &str,
+        shell_id: &str,
+        command_id: &str,
+        resource_uri: &str,
+    ) -> Result<(), WinrmError> {
         let config = self.transport.config();
-        let envelope = soap::signal_terminate_request(
+        let envelope = soap::signal_terminate_request_with_uri(
             &self.transport.endpoint(host),
             shell_id,
             command_id,
+            resource_uri,
             config.operation_timeout_secs,
             config.max_envelope_size,
         );
@@ -637,6 +721,9 @@ impl WinrmClient {
             return Err(reason);
         }
 
+        validate_shell_config(self.transport.config())?;
+        validate_command_args(command, args)?;
+
         let mut create = pin!(self.create_shell(host));
         let shell_id = tokio::select! {
             biased;
@@ -752,7 +839,13 @@ impl WinrmClient {
             if let Some(cap) = max_output
                 && received > cap
             {
-                self.signal_terminate(host, shell_id, command_id).await.ok();
+                bounded(
+                    self.cleanup_budget(),
+                    self.signal_terminate(host, shell_id, command_id),
+                )
+                .await
+                .inspect_err(|e| debug!(error = %e, "failed to terminate command (best-effort)"))
+                .ok();
                 return Err(WinrmError::OutputLimit {
                     kind: crate::error::OutputKind::CommandOutput,
                     limit: cap,
@@ -815,6 +908,16 @@ impl WinrmClient {
     /// [`download_file`](crate::WinrmClient::download_file) always use the
     /// flags.
     ///
+    /// # Script size limit
+    ///
+    /// Because WinRS executes the command through `cmd.exe /C`, the full command
+    /// line is subject to Windows `cmd.exe`'s 8,191-character cap. After the
+    /// `powershell.exe` path, flags, and UTF-16LE + base64 expansion of
+    /// `-EncodedCommand` (~2.67× for ASCII), scripts longer than roughly 3,000
+    /// ASCII characters will fail on the host. For larger scripts, upload a
+    /// `.ps1` file with [`upload_file`](crate::WinrmClient::upload_file) and
+    /// invoke it, or stream input through a [`Shell`].
+    ///
     /// # Errors
     ///
     /// Those of [`run_command`](Self::run_command). A script that fails is
@@ -848,6 +951,10 @@ impl WinrmClient {
     /// [`run_command_with_timeout`](Self::run_command_with_timeout) for what
     /// happens on expiry (terminate signal, shell deleted,
     /// [`WinrmError::Timeout`] with `timeout` rounded up to whole seconds).
+    ///
+    /// Subject to the same `cmd.exe` 8,191-character command-line cap (~3,000
+    /// ASCII characters after UTF-16LE + base64 encoding) as
+    /// [`run_powershell`](Self::run_powershell).
     ///
     /// # Example
     /// ```rust,no_run
@@ -917,6 +1024,11 @@ impl WinrmClient {
     ///
     /// Those of [`run_command`](Self::run_command), and
     /// [`WinrmError::Cancelled`] when `cancel` is cancelled first.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, host, command, args, cancel),
+        fields(host = %crate::transport::log_host(host), args_len = args.len())
+    )]
     pub async fn run_command_with_cancel(
         &self,
         host: &str,
@@ -945,10 +1057,19 @@ impl WinrmClient {
     /// (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, never
     /// the 32-bit one).
     ///
+    /// Subject to the same `cmd.exe` 8,191-character command-line cap (~3,000
+    /// ASCII characters after UTF-16LE + base64 encoding) as
+    /// [`run_powershell`](Self::run_powershell).
+    ///
     /// # Errors
     ///
     /// Those of [`run_powershell`](Self::run_powershell), and
     /// [`WinrmError::Cancelled`] when `cancel` is cancelled first.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, script, host, cancel),
+        fields(host = %crate::transport::log_host(host), script_len = script.len())
+    )]
     pub async fn run_powershell_with_cancel(
         &self,
         host: &str,
@@ -1018,6 +1139,10 @@ impl WinrmClient {
         query: &str,
         namespace: Option<&str>,
     ) -> Result<String, WinrmError> {
+        soap::validate_xml_1_0_text("WQL query", query)?;
+        if let Some(ns) = namespace {
+            soap::validate_xml_1_0_text("WQL namespace", ns)?;
+        }
         let config = self.transport.config();
         let endpoint = self.transport.endpoint(host);
 
@@ -1042,9 +1167,10 @@ impl WinrmClient {
         let mut pacer = PollPacer::default();
         while let Some(ctx) = context {
             let polled_at = tokio::time::Instant::now();
-            let pull_envelope = soap::pull_request(
+            let pull_envelope = soap::pull_request_for(
                 &endpoint,
                 &ctx,
+                namespace,
                 config.operation_timeout_secs,
                 config.max_envelope_size,
             );
@@ -1268,6 +1394,7 @@ impl WinrmClient {
         shell_id: &str,
         resource_uri: &str,
     ) -> Result<Shell<'_>, WinrmError> {
+        soap::validate_xml_1_0_text("resource_uri", resource_uri)?;
         let config = self.transport.config();
         let envelope = soap::reconnect_shell_request_with_uri(
             &self.transport.endpoint(host),
@@ -1286,6 +1413,29 @@ impl WinrmClient {
             ShellKind::from_resource_uri(resource_uri),
         ))
     }
+}
+
+/// Validate that shell configuration strings carried in a Create envelope
+/// contain only legal XML 1.0 characters.
+fn validate_shell_config(config: &WinrmConfig) -> Result<(), WinrmError> {
+    if let Some(dir) = config.working_directory.as_deref() {
+        soap::validate_xml_1_0_text("working_directory", dir)?;
+    }
+    for (key, val) in &config.env_vars {
+        soap::validate_xml_1_0_text("env_vars key", key)?;
+        soap::validate_xml_1_0_text("env_vars value", val)?;
+    }
+    Ok(())
+}
+
+/// Validate that a command and its arguments contain only legal XML 1.0
+/// characters.
+pub(crate) fn validate_command_args(command: &str, args: &[&str]) -> Result<(), WinrmError> {
+    soap::validate_xml_1_0_text("command", command)?;
+    for arg in args {
+        soap::validate_xml_1_0_text("command argument", arg)?;
+    }
+    Ok(())
 }
 
 /// Refuse the WQL items collected so far once they exceed

@@ -461,7 +461,7 @@ WINRM_HOST=server.corp.example WINRM_AUTH=kerberos cargo run --example auth_meth
 | `operation_timeout_secs` | `60` | WinRM operation timeout (SOAP-level) |
 | `auth_method` | `Ntlm` | `Basic`, `Ntlm`, `Kerberos`, `Certificate`, or `CredSsp` |
 | `max_envelope_size` | `153600` | Maximum SOAP envelope size in bytes |
-| `max_retries` | `0` | Retries for transient HTTP errors (exponential backoff) |
+| `max_retries` | `0` | Retries for pre-send connect failures (`WinrmError::Http` with `is_connect()`, exponential backoff); never retries after sending or for CredSSP |
 | `client_cert_pem` | `None` | Path to client cert PEM (Certificate auth) |
 | `client_key_pem` | `None` | Path to client key PEM (Certificate auth) |
 | `proxy` | `None` | Proxy URL as a `SecretString` (e.g. `SecretString::from("http://proxy:8080")`), wiped on drop; CredSSP takes `http://` and `socks5://` only |
@@ -585,7 +585,7 @@ cargo test --test integration_real -- --ignored
 
 The `credssp` feature links the host's OpenSSL (libssl) through `openssl-sys`: dynamically by default, statically with `OPENSSL_STATIC=1`, from a chosen install with `OPENSSL_DIR`. Building needs the headers and `pkg-config` (`libssl-dev pkg-config` on Debian and Ubuntu, `openssl-devel` on Fedora and RHEL).
 
-The inner CredSSP TLS client runs on that library. It parses records the server controls, including the server certificate, before any NTLM authentication and with certificate verification off (the inner channel is bound by `pubKeyAuth` instead). Keep that library on a branch that still receives security fixes, from OpenSSL upstream or from your distribution's backports. As of `openssl-sys` 0.9.118 it builds against OpenSSL 1.1.0, 1.1.1, 3.x and 4.x and LibreSSL 3.5 to 4.4. This crate is interop-tested only with OpenSSL 3.5 against Windows Server 2025. LibreSSL builds but has never been tested against SChannel. Each CredSSP handshake logs the OpenSSL version loaded at run time (`debug` level, target `winrm_rs::credssp`).
+The inner CredSSP TLS client runs on that library. It parses records the server controls, including the server certificate, before any NTLM authentication and with certificate verification off (the inner channel is bound by `pubKeyAuth` instead). Keep that library on a branch that still receives security fixes, from OpenSSL upstream or from your distribution's backports. As of `openssl-sys` 0.9.118 it builds against OpenSSL 1.1.0, 1.1.1, 3.x and 4.x and LibreSSL 3.5 to 4.4. This crate is interop-tested only with OpenSSL 3.5 against Windows Server 2016, 2019, 2022, and 2025. LibreSSL builds but has never been tested against SChannel. Each CredSSP handshake logs the OpenSSL version loaded at run time (`debug` level, target `winrm_rs::credssp`).
 
 ## License
 

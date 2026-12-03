@@ -321,8 +321,8 @@ pub(crate) fn quote_server_text(text: &str, max_chars: usize) -> String {
 
 /// Errors of a file transfer
 /// ([`WinrmClient::upload_file`](crate::WinrmClient::upload_file),
-/// [`WinrmClient::download_file`](crate::WinrmClient::download_file) and
-/// their `Shell` counterparts).
+/// [`WinrmClient::download_file`](crate::WinrmClient::download_file), and
+/// their `_with_timeout` / `_with_cancel` variants).
 ///
 /// A transfer runs commands on the host, so it also ends with the other
 /// variants of [`WinrmError`]: this enum holds what is specific to it.

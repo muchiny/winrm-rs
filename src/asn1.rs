@@ -288,7 +288,7 @@ pub(crate) const MECH_TYPE_LIST_NTLM: &[u8] = &[
 
 // --- DER Decoding Primitives ---
 
-/// Decode a DER length field. Returns (length, bytes after the field).
+/// Decode a DER length field (ITU-T X.690 §10.1). Returns (length, bytes after the field).
 fn decode_length(data: &[u8]) -> Result<(usize, &[u8]), CredSspError> {
     let Some((&first, rest)) = data.split_first() else {
         return Err(CredSspError::Asn1Decode("empty length".into()));
@@ -299,9 +299,18 @@ fn decode_length(data: &[u8]) -> Result<(usize, &[u8]), CredSspError> {
     let num_bytes = usize::from(first & 0x7F);
     match (num_bytes, rest.split_at_checked(num_bytes)) {
         (1..=3, Some((len_bytes, after))) => {
+            let Some((&first_len_byte, _)) = len_bytes.split_first() else {
+                return Err(CredSspError::Asn1Decode("invalid length encoding".into()));
+            };
+            if first_len_byte == 0 {
+                return Err(CredSspError::Asn1Decode("non-minimal DER length".into()));
+            }
             let len = len_bytes
                 .iter()
                 .fold(0usize, |len, &b| (len << 8) | usize::from(b));
+            if len < 0x80 {
+                return Err(CredSspError::Asn1Decode("non-minimal DER length".into()));
+            }
             Ok((len, after))
         }
         _ => Err(CredSspError::Asn1Decode("invalid length encoding".into())),
@@ -321,6 +330,18 @@ fn read_tlv(data: &[u8]) -> Result<(u8, &[u8], &[u8]), CredSspError> {
         )));
     };
     Ok((tag, value, rest))
+}
+
+/// Read a single TLV that must consume all of `data` (no trailing bytes).
+fn read_exact_tlv(data: &[u8]) -> Result<(u8, &[u8]), CredSspError> {
+    let (tag, value, rest) = read_tlv(data)?;
+    if !rest.is_empty() {
+        return Err(CredSspError::Asn1Decode(format!(
+            "unexpected trailing bytes ({} byte(s))",
+            rest.len()
+        )));
+    }
+    Ok((tag, value))
 }
 
 /// The (tag, value) of each TLV in a SEQUENCE's contents, in order. A
@@ -343,17 +364,33 @@ fn tlvs(mut data: &[u8]) -> impl Iterator<Item = Result<(u8, &[u8]), CredSspErro
     })
 }
 
-/// Find a context-tagged field [tag] within a SEQUENCE's contents.
-fn find_context_tag(data: &[u8], tag: u8) -> Option<&[u8]> {
+/// Find a context-tagged field `[tag]` within a SEQUENCE's contents.
+///
+/// Walks the entire sequence strictly: any malformed or truncated TLV, or any
+/// duplicate tag within the sequence, returns an error instead of treating the
+/// field as absent.
+fn find_context_tag(data: &[u8], tag: u8) -> Result<Option<&[u8]>, CredSspError> {
     let target = 0xA0 | tag;
-    tlvs(data)
-        .map_while(Result::ok)
-        .find_map(|(t, val)| (t == target).then_some(val))
+    let mut found = None;
+    let mut seen = [false; 256];
+    for entry in tlvs(data) {
+        let (t, val) = entry?;
+        if let Some(slot) = seen.get_mut(usize::from(t)) {
+            if *slot {
+                return Err(CredSspError::Asn1Decode(format!("duplicate tag 0x{t:02x}")));
+            }
+            *slot = true;
+        }
+        if t == target {
+            found = Some(val);
+        }
+    }
+    Ok(found)
 }
 
 /// Extract the value from an OCTET STRING TLV.
 fn decode_octet_string(data: &[u8]) -> Result<&[u8], CredSspError> {
-    let (tag, val, _) = read_tlv(data)?;
+    let (tag, val) = read_exact_tlv(data)?;
     if tag != TAG_OCTET_STRING {
         return Err(CredSspError::Asn1Decode(format!(
             "expected OCTET STRING (0x04), got 0x{tag:02x}"
@@ -362,30 +399,44 @@ fn decode_octet_string(data: &[u8]) -> Result<&[u8], CredSspError> {
     Ok(val)
 }
 
-/// Extract an INTEGER value from a TLV.
+/// Extract a non-negative DER INTEGER value from a TLV (ITU-T X.690 §8.3.2).
 ///
-/// Restricts the decoded magnitude to 4 bytes so the accumulator never
-/// overflows `u32`. A hostile CredSSP server could otherwise send a 5-byte
-/// or larger DER INTEGER and silently wrap our result, leading to version
-/// or error-code confusion.
+/// Rejects empty values, negative two's-complement encodings (first byte
+/// `>= 0x80`), non-minimal leading `0x00` padding, trailing bytes, and
+/// magnitudes exceeding 4 bytes (which would overflow `u32`).
 ///
-/// The one 5-byte form accepted is DER sign padding: a leading `0x00` in
-/// front of a value whose high bit is set. That is exactly what
-/// `encode_integer_value` emits for `value >= 0x8000_0000`, so rejecting it
-/// would leave the codec unable to read back its own output.
+/// The one 5-byte form accepted is minimal DER sign padding: a leading `0x00`
+/// followed by 4 bytes whose first byte has its high bit set (`>= 0x80`). That
+/// is exactly what `encode_integer_value` emits for `value >= 0x8000_0000`, so
+/// all `u32` values (including NTSTATUS error codes) round-trip cleanly.
 fn decode_integer(data: &[u8]) -> Result<u32, CredSspError> {
-    let (tag, val, _) = read_tlv(data)?;
+    let (tag, val) = read_exact_tlv(data)?;
     if tag != TAG_INTEGER {
         return Err(CredSspError::Asn1Decode(format!(
             "expected INTEGER (0x02), got 0x{tag:02x}"
         )));
     }
-    // Strip a single leading sign-padding byte before applying the width cap.
-    let magnitude = match val {
-        [0x00, rest @ ..] if !rest.is_empty() => rest,
-        other => other,
+    let Some((&first, rest)) = val.split_first() else {
+        return Err(CredSspError::Asn1Decode("INTEGER is empty".into()));
     };
-    if magnitude.is_empty() || magnitude.len() > 4 {
+    if first & 0x80 != 0 {
+        return Err(CredSspError::Asn1Decode(
+            "negative DER INTEGER is not allowed".into(),
+        ));
+    }
+    // ITU-T X.690 §8.3.2: a leading 0x00 byte is legal for a multi-byte
+    // non-negative INTEGER only when the second byte has its high bit set.
+    let magnitude = if first == 0x00 && !rest.is_empty() {
+        if rest.first().is_none_or(|&b| b & 0x80 == 0) {
+            return Err(CredSspError::Asn1Decode(
+                "non-minimal DER INTEGER (redundant leading 0x00)".into(),
+            ));
+        }
+        rest
+    } else {
+        val
+    };
+    if magnitude.len() > 4 {
         return Err(CredSspError::Asn1Decode(format!(
             "INTEGER length {} unsupported (expected 1..=4)",
             val.len()
@@ -398,39 +449,91 @@ fn decode_integer(data: &[u8]) -> Result<u32, CredSspError> {
     Ok(result)
 }
 
+/// Extract a 32-bit NTSTATUS `errorCode` from a DER INTEGER TLV (MS-CSSP §2.2.1).
+///
+/// Accepts both minimal DER encodings used in the wild for 32-bit `NTSTATUS`:
+/// - non-negative `u32` (1..=4 bytes, or `0x00` + 4 bytes with MSB set,
+///   e.g. `02 05 00 C0 00 00 6D`);
+/// - signed two's-complement `i32` (1..=4 bytes with MSB set, e.g. Windows
+///   SCHANNEL/MSASN1 `02 04 C0 00 00 6D`), sign-extended to 32 bits.
+///
+/// Enforces ITU-T X.690 §8.3.2 minimality (no redundant leading `0x00` or
+/// `0xFF` bytes) and rejects empty, oversized, or trailing-byte TLVs.
+fn decode_error_code(data: &[u8]) -> Result<u32, CredSspError> {
+    let (tag, val) = read_exact_tlv(data)?;
+    if tag != TAG_INTEGER {
+        return Err(CredSspError::Asn1Decode(format!(
+            "expected INTEGER (0x02), got 0x{tag:02x}"
+        )));
+    }
+    let Some((&first, rest)) = val.split_first() else {
+        return Err(CredSspError::Asn1Decode("INTEGER is empty".into()));
+    };
+    if first & 0x80 == 0 {
+        return decode_integer(data);
+    }
+    // ITU-T X.690 §8.3.2: for a negative DER INTEGER, a leading 0xFF byte is
+    // legal in a multi-byte encoding only when the second byte has its high
+    // bit clear (otherwise the first 9 bits are all ones).
+    if first == 0xFF && rest.first().is_some_and(|&b| b & 0x80 != 0) {
+        return Err(CredSspError::Asn1Decode(
+            "non-minimal DER INTEGER (redundant leading 0xff)".into(),
+        ));
+    }
+    if val.len() > 4 {
+        return Err(CredSspError::Asn1Decode(format!(
+            "INTEGER length {} unsupported (expected 1..=4)",
+            val.len()
+        )));
+    }
+    let mut result = -1i32;
+    for &b in val {
+        result = (result << 8) | i32::from(b);
+    }
+    Ok(result.cast_unsigned())
+}
+
 /// Decode a `TSRequest` from DER bytes (MS-CSSP 2.2.1).
 pub(crate) fn decode_ts_request(data: &[u8]) -> Result<TsRequest, CredSspError> {
-    let (tag, seq_data, _) = read_tlv(data)?;
+    let (tag, seq_data) = read_exact_tlv(data)?;
     if tag != TAG_SEQUENCE {
         return Err(CredSspError::Asn1Decode(
             "TSRequest: expected SEQUENCE".into(),
         ));
     }
 
-    let version = find_context_tag(seq_data, 0)
-        .map(decode_integer)
-        .transpose()?
-        .unwrap_or(2);
+    let mut version = None;
+    let mut nego_token = None;
+    let mut auth_info = None;
+    let mut pub_key_auth = None;
+    let mut error_code = None;
+    let mut client_nonce = None;
+    let mut seen = [false; 256];
 
-    let nego_token = find_context_tag(seq_data, 1)
-        .map(decode_nego_data)
-        .transpose()?;
+    for entry in tlvs(seq_data) {
+        let (field_tag, val) = entry?;
+        if let Some(slot) = seen.get_mut(usize::from(field_tag)) {
+            if *slot {
+                return Err(CredSspError::Asn1Decode(format!(
+                    "TSRequest: duplicate tag 0x{field_tag:02x}"
+                )));
+            }
+            *slot = true;
+        }
+        match field_tag {
+            0xA0 => version = Some(decode_integer(val)?),
+            0xA1 => nego_token = Some(decode_nego_data(val)?),
+            0xA2 => auth_info = Some(decode_octet_string(val)?.to_vec()),
+            0xA3 => pub_key_auth = Some(decode_octet_string(val)?.to_vec()),
+            0xA4 => error_code = Some(decode_error_code(val)?),
+            0xA5 => client_nonce = Some(decode_octet_string(val)?.to_vec()),
+            _ => {}
+        }
+    }
 
-    let auth_info = find_context_tag(seq_data, 2)
-        .map(|d| decode_octet_string(d).map(<[u8]>::to_vec))
-        .transpose()?;
-
-    let pub_key_auth = find_context_tag(seq_data, 3)
-        .map(|d| decode_octet_string(d).map(<[u8]>::to_vec))
-        .transpose()?;
-
-    let error_code = find_context_tag(seq_data, 4)
-        .map(decode_integer)
-        .transpose()?;
-
-    let client_nonce = find_context_tag(seq_data, 5)
-        .map(|d| decode_octet_string(d).map(<[u8]>::to_vec))
-        .transpose()?;
+    let version = version.ok_or_else(|| {
+        CredSspError::Asn1Decode("TSRequest: missing mandatory [0] version".into())
+    })?;
 
     Ok(TsRequest {
         version,
@@ -443,22 +546,23 @@ pub(crate) fn decode_ts_request(data: &[u8]) -> Result<TsRequest, CredSspError> 
 }
 
 /// Decode `NegoData ::= SEQUENCE OF SEQUENCE { [0] OCTET STRING }`, checking
-/// every tag. Any deviation is an error, not an absent token.
+/// every tag and rejecting trailing bytes. Any deviation is an error, not an
+/// absent token.
 fn decode_nego_data(d: &[u8]) -> Result<Vec<u8>, CredSspError> {
     let malformed = || CredSspError::Asn1Decode("TSRequest: malformed negoTokens".into());
-    let (seq_of_tag, seq_of, _) = read_tlv(d)?;
+    let (seq_of_tag, seq_of) = read_exact_tlv(d)?;
     if seq_of_tag != TAG_SEQUENCE {
         return Err(malformed());
     }
-    let (inner_tag, inner, _) = read_tlv(seq_of)?;
+    let (inner_tag, inner) = read_exact_tlv(seq_of)?;
     if inner_tag != TAG_SEQUENCE {
         return Err(malformed());
     }
-    let (ctx_tag, token, _) = read_tlv(inner)?;
+    let (ctx_tag, token) = read_exact_tlv(inner)?;
     if ctx_tag != 0xA0 {
         return Err(malformed());
     }
-    let (octet_tag, value, _) = read_tlv(token)?;
+    let (octet_tag, value) = read_exact_tlv(token)?;
     if octet_tag != TAG_OCTET_STRING {
         return Err(malformed());
     }
@@ -467,28 +571,43 @@ fn decode_nego_data(d: &[u8]) -> Result<Vec<u8>, CredSspError> {
 
 /// Extract the inner NTLM token from a SPNEGO message (`NegTokenInit` or `NegTokenResp`).
 pub(crate) fn decode_spnego_token(data: &[u8]) -> Result<Vec<u8>, CredSspError> {
-    let (tag, contents, _) = read_tlv(data)?;
+    let (tag, contents) = read_exact_tlv(data)?;
 
     if tag == 0x60 {
-        // GSS-API APPLICATION[0] wrapper — skip OID, parse NegTokenInit inside [0]
-        // Find the [0] context tag after the OID
-        let (_, _, after_oid) =
-            read_tlv(contents).map_err(|_| CredSspError::Asn1Decode("bad OID in SPNEGO".into()))?;
-        // [0] NegTokenInit → mechToken [2]
-        if let Some(init_data) = find_context_tag(after_oid, 0) {
-            let (_, seq_data, _) = read_tlv(init_data)?;
-            if let Some(token_data) = find_context_tag(seq_data, 2) {
-                return Ok(decode_octet_string(token_data)?.to_vec());
-            }
+        // GSS-API APPLICATION[0] wrapper: OID(SPNEGO) followed by [0] NegTokenInit.
+        let Some(after_oid) = contents.strip_prefix(SPNEGO_OID) else {
+            return Err(CredSspError::Asn1Decode(
+                "expected SPNEGO OID in GSS-API token".into(),
+            ));
+        };
+        let (init_tag, init_data) = read_exact_tlv(after_oid)?;
+        if init_tag != 0xA0 {
+            return Err(CredSspError::Asn1Decode(format!(
+                "expected NegTokenInit (0xa0), got tag 0x{init_tag:02x}"
+            )));
+        }
+        let (seq_tag, seq_data) = read_exact_tlv(init_data)?;
+        if seq_tag != TAG_SEQUENCE {
+            return Err(CredSspError::Asn1Decode(format!(
+                "expected NegTokenInit SEQUENCE (0x30), got tag 0x{seq_tag:02x}"
+            )));
+        }
+        if let Some(token_data) = find_context_tag(seq_data, 2)? {
+            return Ok(decode_octet_string(token_data)?.to_vec());
         }
         Err(CredSspError::Asn1Decode(
             "no mechToken in NegTokenInit".into(),
         ))
     } else if tag == 0xA1 {
         // NegTokenResp [1]
-        let (_, seq_data, _) = read_tlv(contents)?;
+        let (seq_tag, seq_data) = read_exact_tlv(contents)?;
+        if seq_tag != TAG_SEQUENCE {
+            return Err(CredSspError::Asn1Decode(format!(
+                "expected NegTokenResp SEQUENCE (0x30), got tag 0x{seq_tag:02x}"
+            )));
+        }
         // responseToken is [2]
-        if let Some(token_data) = find_context_tag(seq_data, 2) {
+        if let Some(token_data) = find_context_tag(seq_data, 2)? {
             return Ok(decode_octet_string(token_data)?.to_vec());
         }
         Err(CredSspError::Asn1Decode(
@@ -519,19 +638,19 @@ pub(crate) const NEG_STATE_ACCEPT_COMPLETED: u8 = 0;
 /// `mechListMIC` (`[0] ENUMERATED`, `[3] OCTET STRING`).
 ///
 /// The SEQUENCE is walked strictly: every field goes through [`read_tlv`], so
-/// a truncated or malformed field is an error, never "absent". `[0]` must hold
-/// an ENUMERATED with exactly one content byte and `[3]` an OCTET STRING; other
-/// fields are skipped.
+/// a truncated or malformed field, duplicate tag, or trailing bytes are errors,
+/// never "absent". `[0]` must hold an ENUMERATED with exactly one content byte
+/// and `[3]` an OCTET STRING; other distinct fields are skipped.
 pub(crate) fn decode_spnego_final(
     data: &[u8],
 ) -> Result<(Option<u8>, Option<Vec<u8>>), CredSspError> {
-    let (tag, contents, _) = read_tlv(data)?;
+    let (tag, contents) = read_exact_tlv(data)?;
     if tag != 0xA1 {
         return Err(CredSspError::Asn1Decode(format!(
             "expected NegTokenResp (0xa1), got tag 0x{tag:02x}"
         )));
     }
-    let (seq_tag, fields, _) = read_tlv(contents)?;
+    let (seq_tag, fields) = read_exact_tlv(contents)?;
     if seq_tag != TAG_SEQUENCE {
         return Err(CredSspError::Asn1Decode(format!(
             "expected NegTokenResp SEQUENCE (0x30), got tag 0x{seq_tag:02x}"
@@ -539,11 +658,20 @@ pub(crate) fn decode_spnego_final(
     }
     let mut state = None;
     let mut mic = None;
+    let mut seen = [false; 256];
     for field in tlvs(fields) {
         let (field_tag, value) = field?;
+        if let Some(slot) = seen.get_mut(usize::from(field_tag)) {
+            if *slot {
+                return Err(CredSspError::Asn1Decode(format!(
+                    "NegTokenResp: duplicate tag 0x{field_tag:02x}"
+                )));
+            }
+            *slot = true;
+        }
         match field_tag {
             0xA0 => {
-                let (enum_tag, enum_value, _) = read_tlv(value)?;
+                let (enum_tag, enum_value) = read_exact_tlv(value)?;
                 let [byte] = *enum_value else {
                     return Err(CredSspError::Asn1Decode(
                         "NegTokenResp: negState must be one byte".into(),
@@ -574,9 +702,19 @@ pub(crate) fn decode_spnego_final(
 #[cfg(any(test, feature = "__internal"))]
 pub(crate) fn extract_subject_public_key(cert_der: &[u8]) -> Result<Vec<u8>, CredSspError> {
     // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
-    let (_, cert_seq, _) = read_tlv(cert_der)?;
+    let (cert_tag, cert_seq) = read_exact_tlv(cert_der)?;
+    if cert_tag != TAG_SEQUENCE {
+        return Err(CredSspError::Asn1Decode(
+            "Certificate: expected SEQUENCE".into(),
+        ));
+    }
     // TBSCertificate ::= SEQUENCE { version, serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ... }
-    let (_, tbs_seq, _) = read_tlv(cert_seq)?;
+    let (tbs_tag, tbs_seq, _) = read_tlv(cert_seq)?;
+    if tbs_tag != TAG_SEQUENCE {
+        return Err(CredSspError::Asn1Decode(
+            "TBSCertificate: expected SEQUENCE".into(),
+        ));
+    }
 
     // Skip fields until we reach subjectPublicKeyInfo (7th field, index 6)
     // But field count varies due to optional version. Let's find SubjectPublicKeyInfo
@@ -634,28 +772,30 @@ pub(crate) fn encode_spnego_final(neg_state: u8, mech_list_mic: Option<&[u8]>) -
 #[cfg(test)]
 pub(crate) fn decode_ts_credentials(der: &[u8]) -> Result<(String, String, String), CredSspError> {
     let missing = |what: &str| CredSspError::Asn1Decode(format!("TSCredentials: no {what}"));
-    let (tag, creds, _) = read_tlv(der)?;
+    let (tag, creds) = read_exact_tlv(der)?;
     if tag != TAG_SEQUENCE {
         return Err(CredSspError::Asn1Decode(
             "TSCredentials: expected SEQUENCE".into(),
         ));
     }
-    let cred_type = decode_integer(find_context_tag(creds, 0).ok_or_else(|| missing("credType"))?)?;
+    let cred_type =
+        decode_integer(find_context_tag(creds, 0)?.ok_or_else(|| missing("credType"))?)?;
     if cred_type != 1 {
         return Err(CredSspError::Asn1Decode(format!(
             "TSCredentials: credType {cred_type}, expected 1"
         )));
     }
     let password_creds =
-        decode_octet_string(find_context_tag(creds, 1).ok_or_else(|| missing("credentials"))?)?;
-    let (tag, fields, _) = read_tlv(password_creds)?;
+        decode_octet_string(find_context_tag(creds, 1)?.ok_or_else(|| missing("credentials"))?)?;
+    let (tag, fields) = read_exact_tlv(password_creds)?;
     if tag != TAG_SEQUENCE {
         return Err(CredSspError::Asn1Decode(
             "TSPasswordCreds: expected SEQUENCE".into(),
         ));
     }
     let field = |n: u8, what: &str| -> Result<String, CredSspError> {
-        let value = decode_octet_string(find_context_tag(fields, n).ok_or_else(|| missing(what))?)?;
+        let value =
+            decode_octet_string(find_context_tag(fields, n)?.ok_or_else(|| missing(what))?)?;
         Ok(crate::ntlm::crypto::from_utf16le(value))
     };
     Ok((

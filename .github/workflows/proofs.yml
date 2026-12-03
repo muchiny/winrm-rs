@@ -17,13 +17,16 @@ name: Proofs
 # It is not one of the jobs `CI passed` waits for: a failure here fails this
 # workflow and nothing else.
 
-# The paths are those Charon reads: it builds the crate, so anything that is
-# compiled can change the translation. The two lists are the same.
+# Only the ASN.1 length functions (`src/asn1.rs`, plus `CredSspError` in
+# `src/error.rs` which `Types.lean` translates) are proved, so narrow the
+# trigger to files that can change the translation or proofs. The two lists
+# are the same.
 on:
   push:
     branches: [main]
     paths:
-      - "src/**"
+      - "src/asn1.rs"
+      - "src/error.rs"
       - "Cargo.toml"
       - "Cargo.lock"
       - "proofs/**"
@@ -32,7 +35,8 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - "src/**"
+      - "src/asn1.rs"
+      - "src/error.rs"
       - "Cargo.toml"
       - "Cargo.lock"
       - "proofs/**"
@@ -64,6 +68,24 @@ jobs:
       # `asn1.rs` is compiled with the `credssp` feature, which needs OpenSSL.
       - name: Install OpenSSL headers
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+
+      - name: Read Aeneas tag
+        id: aeneas
+        run: |
+          tag=$(sed -n 's/^AENEAS_TAG="\(.*\)"$/\1/p' scripts/lean.sh)
+          [[ "$tag" =~ ^[A-Za-z0-9._-]+$ ]] \
+            || { echo "::error::could not read AENEAS_TAG from scripts/lean.sh"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # Cache only the small Aeneas/Charon binaries (~50 MB). `proofs/.lake` is
+      # left out because Mathlib's multi-GB `.olean` files would count against
+      # GitHub's 10 GB repo-wide cache quota and evict `rust-cache` / fuzz
+      # corpora (`lake exe cache get` already fetches prebuilt Mathlib oleans).
+      - name: Cache Aeneas and Charon
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/aeneas
+          key: aeneas-${{ runner.os }}-${{ steps.aeneas.outputs.tag }}
 
       # The release of Aeneas pinned in scripts/lean.sh, checked against its
       # SHA-256, and the Rust nightly that its Charon is built against. No

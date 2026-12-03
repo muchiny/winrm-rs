@@ -12,13 +12,19 @@ use crate::transfer::RemotePathPolicy;
 use crate::transport::TransportOptions;
 
 /// Typestate marker: credentials have not yet been provided.
+#[derive(Debug)]
 pub struct NeedsCredentials;
 /// Typestate marker: all required fields are set and [`build`](WinrmClientBuilder::build) can be called.
+#[derive(Debug)]
 pub struct Ready;
 
 /// Builder for [`WinrmClient`] with compile-time state tracking.
 ///
 /// Ensures that credentials are always provided before the client is built.
+///
+/// Its `Debug` output lists every setting, redacts credentials as
+/// `"<redacted>"` and any installed request hook as `"<hook>"`, and delegates
+/// to [`WinrmConfig`]'s redacted `Debug` implementation.
 ///
 /// # Example
 /// ```no_run
@@ -43,6 +49,29 @@ pub struct WinrmClientBuilder<S = NeedsCredentials> {
     /// Log SOAP bodies at `trace` (off by default).
     log_soap_bodies: bool,
     _state: std::marker::PhantomData<S>,
+}
+
+impl<S> std::fmt::Debug for WinrmClientBuilder<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured so that a new field cannot be left out silently.
+        let Self {
+            config,
+            credentials,
+            before_send,
+            options,
+            remote_path_policy,
+            log_soap_bodies,
+            _state: _,
+        } = self;
+        f.debug_struct("WinrmClientBuilder")
+            .field("config", config)
+            .field("credentials", &credentials.as_ref().map(|_| "<redacted>"))
+            .field("before_send", &before_send.as_ref().map(|_| "<hook>"))
+            .field("options", options)
+            .field("remote_path_policy", remote_path_policy)
+            .field("log_soap_bodies", log_soap_bodies)
+            .finish()
+    }
 }
 
 impl<S> WinrmClientBuilder<S> {
@@ -199,37 +228,7 @@ impl<S> WinrmClientBuilder<S> {
         self.options.use_env_proxy = !ignore;
         self
     }
-}
 
-impl WinrmClientBuilder<NeedsCredentials> {
-    /// Create a new builder with the given configuration.
-    pub fn new(config: WinrmConfig) -> Self {
-        Self {
-            config,
-            credentials: None,
-            before_send: None,
-            options: TransportOptions::default(),
-            remote_path_policy: RemotePathPolicy::default(),
-            log_soap_bodies: false,
-            _state: std::marker::PhantomData,
-        }
-    }
-
-    /// Set the authentication credentials, transitioning to the `Ready` state.
-    pub fn credentials(self, creds: WinrmCredentials) -> WinrmClientBuilder<Ready> {
-        WinrmClientBuilder {
-            config: self.config,
-            credentials: Some(creds),
-            before_send: self.before_send,
-            options: self.options,
-            remote_path_policy: self.remote_path_policy,
-            log_soap_bodies: self.log_soap_bodies,
-            _state: std::marker::PhantomData,
-        }
-    }
-}
-
-impl WinrmClientBuilder<Ready> {
     /// Install a hook that runs before every SOAP request this client sends,
     /// and before each retry of one. Return `true` to send, `false` to refuse:
     /// a refused request sends nothing and fails with [`WinrmError::Cancelled`].
@@ -557,7 +556,37 @@ impl WinrmClientBuilder<Ready> {
         self.remote_path_policy = policy;
         self
     }
+}
 
+impl WinrmClientBuilder<NeedsCredentials> {
+    /// Create a new builder with the given configuration.
+    pub fn new(config: WinrmConfig) -> Self {
+        Self {
+            config,
+            credentials: None,
+            before_send: None,
+            options: TransportOptions::default(),
+            remote_path_policy: RemotePathPolicy::default(),
+            log_soap_bodies: false,
+            _state: std::marker::PhantomData,
+        }
+    }
+
+    /// Set the authentication credentials, transitioning to the `Ready` state.
+    pub fn credentials(self, creds: WinrmCredentials) -> WinrmClientBuilder<Ready> {
+        WinrmClientBuilder {
+            config: self.config,
+            credentials: Some(creds),
+            before_send: self.before_send,
+            options: self.options,
+            remote_path_policy: self.remote_path_policy,
+            log_soap_bodies: self.log_soap_bodies,
+            _state: std::marker::PhantomData,
+        }
+    }
+}
+
+impl WinrmClientBuilder<Ready> {
     /// Build the [`WinrmClient`].
     ///
     /// # Errors

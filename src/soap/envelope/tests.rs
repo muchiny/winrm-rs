@@ -841,8 +841,18 @@ fn kind_table() -> Vec<(&'static str, String, RequestKind)> {
             K::Signal,
         ),
         (
+            "signal_terminate_request_with_uri",
+            signal_terminate_request_with_uri(ep, "S", "C", ps, t, m),
+            K::Signal,
+        ),
+        (
             "signal_ctrl_c_request",
             signal_ctrl_c_request(ep, "S", "C", t, m),
+            K::Signal,
+        ),
+        (
+            "signal_ctrl_c_request_with_uri",
+            signal_ctrl_c_request_with_uri(ep, "S", "C", ps, t, m),
             K::Signal,
         ),
         (
@@ -871,6 +881,11 @@ fn kind_table() -> Vec<(&'static str, String, RequestKind)> {
             K::Enumerate,
         ),
         ("pull_request", pull_request(ep, "ctx", t, m), K::Pull),
+        (
+            "pull_request_for",
+            pull_request_for(ep, "ctx", Some("root/StandardCimv2"), t, m),
+            K::Pull,
+        ),
     ]
 }
 
@@ -887,12 +902,15 @@ fn every_request_builder_has_a_known_kind() {
 fn every_request_builder_is_in_the_kind_table() {
     // The functions of `envelope.rs` that are not request builders.
     let not_builders = [
+        "is_valid_xml_1_0_char",
+        "validate_xml_1_0_text",
         "xml_escape",
         "with_session_id",
         "request_action",
-        "build_header",
         "build_header_for",
+        "build_header_with_options",
         "signal_request",
+        "wmi_resource_uri",
     ];
     // `envelope.rs` holds no test code (the tests are this file), so each
     // `fn` in it counts.
@@ -991,4 +1009,228 @@ fn request_action_ignores_an_action_tag_in_an_escaped_value() {
         153_600,
     );
     assert_eq!(request_action(&env), Some(ACTION_ENUMERATE));
+}
+
+#[test]
+fn every_envelope_is_valid_soap_1_2_with_options_inside_header() {
+    use quick_xml::events::Event;
+    use quick_xml::reader::Reader;
+
+    let session_id = "uuid:11111111-2222-3333-4444-555555555555";
+    for (name, raw_envelope, _) in kind_table() {
+        let with_sid = with_session_id(&raw_envelope, session_id);
+        for (variant, xml) in [
+            ("raw", raw_envelope.as_str()),
+            ("session", with_sid.as_str()),
+        ] {
+            let mut reader = Reader::from_str(xml);
+            let mut stack: Vec<String> = Vec::new();
+            let mut roots: Vec<String> = Vec::new();
+            let mut direct_children: Vec<String> = Vec::new();
+            let mut option_set_parents: Vec<Vec<String>> = Vec::new();
+
+            loop {
+                match reader
+                    .read_event()
+                    .unwrap_or_else(|e| panic!("{name} ({variant}): malformed XML: {e}\n{xml}"))
+                {
+                    Event::Start(start) => {
+                        let local_name = start.local_name();
+                        let local: &str = local_name.as_ref();
+                        if stack.is_empty() {
+                            roots.push(local.to_string());
+                        } else if stack.len() == 1 {
+                            direct_children.push(local.to_string());
+                        }
+                        if local == "OptionSet" {
+                            option_set_parents.push(stack.clone());
+                        }
+                        stack.push(local.to_string());
+                    }
+                    Event::Empty(start) => {
+                        let local_name = start.local_name();
+                        let local: &str = local_name.as_ref();
+                        if stack.is_empty() {
+                            roots.push(local.to_string());
+                        } else if stack.len() == 1 {
+                            direct_children.push(local.to_string());
+                        }
+                        if local == "OptionSet" {
+                            option_set_parents.push(stack.clone());
+                        }
+                    }
+                    Event::End(_) => {
+                        stack.pop();
+                    }
+                    Event::Text(text) if stack.len() <= 1 => {
+                        let text: &str = &text;
+                        assert!(
+                            text.trim().is_empty(),
+                            "{name} ({variant}): non-whitespace text outside Header/Body: {text:?}"
+                        );
+                    }
+                    Event::Eof => break,
+                    _ => {}
+                }
+            }
+
+            assert!(
+                stack.is_empty(),
+                "{name} ({variant}): unclosed elements: {stack:?}"
+            );
+            assert_eq!(roots, ["Envelope"], "{name} ({variant}): root mismatch");
+            assert_eq!(
+                direct_children,
+                ["Header", "Body"],
+                "{name} ({variant}): Envelope direct children must be Header and Body only:\n{xml}"
+            );
+            for parent in &option_set_parents {
+                assert_eq!(
+                    *parent,
+                    ["Envelope", "Header"],
+                    "{name} ({variant}): OptionSet must be a direct child of Header:\n{xml}"
+                );
+            }
+            if matches!(
+                name,
+                "create_shell_request" | "create_psrp_shell_request" | "receive_psrp_request"
+            ) {
+                assert_eq!(
+                    option_set_parents.len(),
+                    1,
+                    "{name} ({variant}): expected one OptionSet inside Header:\n{xml}"
+                );
+            }
+        }
+    }
+
+    let create = create_shell_request(
+        "http://h:5985/wsman",
+        &crate::config::WinrmConfig::default(),
+    );
+    let header_end = create.find("</s:Header>").unwrap();
+    let header_slice = &create[..header_end];
+    assert!(header_slice.contains("WINRS_NOPROFILE"), "{create}");
+    assert!(header_slice.contains("WINRS_CODEPAGE"), "{create}");
+}
+
+#[test]
+fn pull_request_for_uses_default_and_custom_wmi_namespace() {
+    let default_xml = pull_request_for("http://h/wsman", "ctx-1", None, 60, 153_600);
+    assert!(
+        default_xml.contains(
+            r#"<wsman:ResourceURI s:mustUnderstand="true">http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/*</wsman:ResourceURI>"#
+        ),
+        "{default_xml}"
+    );
+
+    let custom_xml = pull_request_for(
+        "http://h/wsman",
+        "ctx-1",
+        Some("root/StandardCimv2"),
+        60,
+        153_600,
+    );
+    assert!(
+        custom_xml.contains(
+            r#"<wsman:ResourceURI s:mustUnderstand="true">http://schemas.microsoft.com/wbem/wsman/1/wmi/root/StandardCimv2/*</wsman:ResourceURI>"#
+        ),
+        "{custom_xml}"
+    );
+    assert!(!custom_xml.contains("root/cimv2"), "{custom_xml}");
+}
+
+#[test]
+fn pull_request_for_escapes_resource_uri() {
+    let xml = pull_request_for(
+        "http://h/wsman",
+        "ctx-1",
+        Some("root/cimv2</wsman:ResourceURI><evil>x</evil><wsman:ResourceURI>"),
+        30,
+        153_600,
+    );
+    assert!(!xml.contains("<evil>"), "namespace injected an element");
+    assert!(xml.contains("&lt;evil&gt;"));
+    assert_eq!(xml.matches("<wsman:ResourceURI").count(), 1);
+}
+
+#[test]
+fn signal_requests_with_uri_carry_and_escape_custom_uri() {
+    let custom_uri = "http://schemas.example.com/custom/shell";
+    let term = signal_terminate_request_with_uri(
+        "http://h:5985/wsman",
+        "S1",
+        "C1",
+        custom_uri,
+        60,
+        153_600,
+    );
+    assert!(term.contains(custom_uri), "{term}");
+    assert!(term.contains(SIGNAL_TERMINATE), "{term}");
+    assert!(!term.contains(RESOURCE_URI_CMD), "{term}");
+
+    let ctrl_c =
+        signal_ctrl_c_request_with_uri("http://h:5985/wsman", "S1", "C1", custom_uri, 60, 153_600);
+    assert!(ctrl_c.contains(custom_uri), "{ctrl_c}");
+    assert!(ctrl_c.contains(SIGNAL_CTRL_C), "{ctrl_c}");
+    assert!(!ctrl_c.contains(RESOURCE_URI_CMD), "{ctrl_c}");
+
+    let escaped = signal_ctrl_c_request_with_uri(
+        "http://h:5985/wsman",
+        "S1",
+        "C1",
+        "http://x/<evil>",
+        60,
+        153_600,
+    );
+    assert!(!escaped.contains("<evil>"), "{escaped}");
+    assert!(escaped.contains("&lt;evil&gt;"), "{escaped}");
+}
+
+#[test]
+fn xml_escape_replaces_illegal_xml_1_0_chars_and_preserves_legal_ones() {
+    let illegal: Vec<char> = ('\u{0000}'..='\u{0008}')
+        .chain(['\u{000B}', '\u{000C}'])
+        .chain('\u{000E}'..='\u{001F}')
+        .chain(['\u{FFFE}', '\u{FFFF}'])
+        .collect();
+
+    for c in illegal {
+        assert!(!is_valid_xml_1_0_char(c), "U+{:04X}", u32::from(c));
+        let input = format!("a{c}b");
+        assert_eq!(
+            xml_escape(&input),
+            "a\u{FFFD}b",
+            "illegal U+{:04X} must be replaced with U+FFFD",
+            u32::from(c)
+        );
+        let err = validate_xml_1_0_text("test_field", &input).unwrap_err();
+        assert!(
+            matches!(&err, crate::error::WinrmError::Config(msg) if msg.contains("test_field")),
+            "U+{:04X}: {err:?}",
+            u32::from(c)
+        );
+    }
+
+    let legal = [
+        '\t',
+        '\n',
+        '\r',
+        ' ',
+        'A',
+        '\u{007F}',
+        '\u{0085}',
+        '\u{D7FF}',
+        '\u{E000}',
+        '\u{FFFD}',
+        '\u{10000}',
+        '\u{1F600}',
+        '\u{10FFFF}',
+    ];
+    for c in legal {
+        assert!(is_valid_xml_1_0_char(c), "U+{:04X}", u32::from(c));
+        let input = format!("a{c}b");
+        assert_eq!(xml_escape(&input), input, "legal U+{:04X}", u32::from(c));
+        assert!(validate_xml_1_0_text("test_field", &input).is_ok());
+    }
 }

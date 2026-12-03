@@ -1,11 +1,25 @@
 //! `xml_escape` is the single choke point protecting every outgoing envelope.
-//! If it is not both *complete* (no markup character survives) and *injective*
-//! (the original text is recoverable), the SOAP layer is either injectable or
-//! silently corrupting the command it sends.
+//! It must be *complete* (no raw markup character or illegal XML 1.0 character
+//! survives) and *injective* on legal XML 1.0 characters (the original text is
+//! recoverable once disallowed XML 1.0 characters are replaced with `U+FFFD`),
+//! so the SOAP layer is neither injectable nor producing malformed XML 1.0.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use winrm_rs::__fuzz::xml_escape;
+
+/// Whether `c` is a legal XML 1.0 character (W3C XML 1.0 §2.2).
+const fn is_valid_xml_1_0_char(c: char) -> bool {
+    !matches!(
+        c,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{FFFE}'
+            | '\u{FFFF}'
+    )
+}
 
 /// Reverse of `xml_escape`. Returns `None` if the input contains an `&` that
 /// does not start one of the five predefined entities.
@@ -41,20 +55,34 @@ fuzz_target!(|data: &[u8]| {
     };
     let escaped = xml_escape(s);
 
-    // Complete: no raw markup character survives escaping.
+    // Complete: no raw markup character or illegal XML 1.0 character survives.
     for c in ['<', '>', '"', '\''] {
         assert!(
             !escaped.contains(c),
             "xml_escape left a raw {c:?} in the output"
         );
     }
+    assert!(
+        escaped.chars().all(is_valid_xml_1_0_char),
+        "xml_escape left an illegal XML 1.0 character in the output"
+    );
 
-    // Injective: the original text is recoverable, so escaping never merges
-    // two different values into the same envelope text.
+    // Injective on legal XML 1.0 characters: disallowed characters become
+    // U+FFFD, and every legal character round-trips cleanly.
+    let expected: String = s
+        .chars()
+        .map(|c| {
+            if is_valid_xml_1_0_char(c) {
+                c
+            } else {
+                char::REPLACEMENT_CHARACTER
+            }
+        })
+        .collect();
     assert_eq!(
         unescape(&escaped).as_deref(),
-        Some(s),
-        "xml_escape is not reversible"
+        Some(expected.as_str()),
+        "xml_escape is not reversible on legal XML 1.0 characters"
     );
 
     // Idempotent under decode: escaping twice then decoding twice is identity.

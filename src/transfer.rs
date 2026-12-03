@@ -2,7 +2,11 @@
 //
 // Upload and download files using PowerShell base64 chunking.
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::{Pin, pin};
+use std::task::Poll;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -277,10 +281,22 @@ impl WinrmClient {
     /// `[IO.File]::Open('Append')`. The small chunk size is dictated by the
     /// WinRS command-line limit (~8191 chars) after triple encoding (base64
     /// → UTF-16LE → base64). What else the command line carries shrinks it,
-    /// so that every command line stays inside that limit: the host's check
-    /// of the path under
+    /// so that every command line stays inside that limit: under the default
     /// [`RemotePathPolicy::LocalDrive`](crate::RemotePathPolicy::LocalDrive)
-    /// (1830 bytes a chunk for a short path), and a long remote path.
+    /// the host-side path check reduces each chunk to ~1.8 KiB (1830 bytes for
+    /// a short path), and a longer remote path shrinks it further (down to
+    /// ~1 KiB at `MAX_PATH`); under
+    /// [`RemotePathPolicy::Any`](crate::RemotePathPolicy::Any) a short path
+    /// reaches 2000 bytes. Each chunk runs as one PowerShell invocation inside
+    /// a single shell (~560 round-trips per MiB under `LocalDrive`), so this
+    /// method is suited to small files and scripts rather than bulk transfers.
+    ///
+    /// Built on per-chunk [`Shell::run_command`](crate::Shell::run_command)
+    /// calls, it has no overall time limit across all chunks; use
+    /// [`upload_file_with_timeout`](Self::upload_file_with_timeout) to bound
+    /// the whole upload or
+    /// [`upload_file_with_cancel`](Self::upload_file_with_cancel) to cancel it
+    /// cooperatively.
     ///
     /// The transfer scripts run
     /// `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive`:
@@ -350,28 +366,213 @@ impl WinrmClient {
     /// Otherwise the errors of [`open_shell`](Self::open_shell) and, for each
     /// chunk, of [`Shell::run_command`](crate::Shell::run_command), its
     /// deadline included.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, host),
+        fields(host = %crate::transport::log_host(host))
+    )]
     pub async fn upload_file(
         &self,
         host: &str,
         local_path: &Path,
         remote_path: &str,
     ) -> Result<u64, WinrmError> {
+        self.upload_file_until(host, local_path, remote_path, std::future::pending(), false)
+            .await
+    }
+
+    /// Upload a local file to a remote Windows host, giving up after `timeout`.
+    ///
+    /// Like [`upload_file`](Self::upload_file), including its chunking
+    /// behaviour (~1.8 KiB/chunk under
+    /// [`RemotePathPolicy::LocalDrive`](crate::RemotePathPolicy::LocalDrive))
+    /// and `# Security` cautions, but the whole upload (local read, shell
+    /// creation, and every chunk) must finish within `timeout`. On expiry the
+    /// remote shell is deleted (best effort, bounded by
+    /// `operation_timeout_secs`, at most 10 s) and [`WinrmError::Timeout`] is
+    /// returned with `timeout` rounded up to whole seconds (at least 1). A
+    /// timeout that fires after the first chunk may leave a partial remote
+    /// file.
+    ///
+    /// Returns the number of bytes uploaded.
+    ///
+    /// # Example
+    /// ```rust,no_run
+    /// # use std::{path::Path, time::Duration};
+    /// # use winrm_rs::{WinrmClient, WinrmConfig, WinrmCredentials, WinrmError};
+    /// # async fn example() -> Result<(), WinrmError> {
+    /// # let client = WinrmClient::new(WinrmConfig::default(), WinrmCredentials::new("u", "p", ""))?;
+    /// let bytes = client
+    ///     .upload_file_with_timeout(
+    ///         "server",
+    ///         Path::new("script.ps1"),
+    ///         r"C:\temp\script.ps1",
+    ///         Duration::from_secs(60),
+    ///     )
+    ///     .await?;
+    /// println!("{bytes} bytes");
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`upload_file`](Self::upload_file), and [`WinrmError::Timeout`]
+    /// when `timeout` passes before the upload completes.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, host),
+        fields(host = %crate::transport::log_host(host))
+    )]
+    pub async fn upload_file_with_timeout(
+        &self,
+        host: &str,
+        local_path: &Path,
+        remote_path: &str,
+        timeout: Duration,
+    ) -> Result<u64, WinrmError> {
+        self.upload_file_until(host, local_path, remote_path, deadline_stop(timeout), true)
+            .await
+    }
+
+    /// Upload a local file to a remote Windows host, with cooperative
+    /// cancellation via a [`CancellationToken`](crate::CancellationToken).
+    ///
+    /// Like [`upload_file`](Self::upload_file), including its chunking
+    /// behaviour (~1.8 KiB/chunk under
+    /// [`RemotePathPolicy::LocalDrive`](crate::RemotePathPolicy::LocalDrive))
+    /// and `# Security` cautions, but cancelling `cancel` stops the transfer,
+    /// deletes the remote shell (best effort, bounded by
+    /// `operation_timeout_secs`, at most 10 s), and returns
+    /// [`WinrmError::Cancelled`]. A token that is already cancelled returns at
+    /// once without reading `local_path` or sending anything (after checking
+    /// `remote_path`). Cancelling after the first chunk may leave a partial
+    /// remote file.
+    ///
+    /// Returns the number of bytes uploaded.
+    ///
+    /// # Example
+    /// ```rust,no_run
+    /// # use std::path::Path;
+    /// # use winrm_rs::{CancellationToken, WinrmClient, WinrmConfig, WinrmCredentials, WinrmError};
+    /// # async fn example() -> Result<(), WinrmError> {
+    /// # let client = WinrmClient::new(WinrmConfig::default(), WinrmCredentials::new("u", "p", ""))?;
+    /// let cancel = CancellationToken::new();
+    /// let bytes = client
+    ///     .upload_file_with_cancel(
+    ///         "server",
+    ///         Path::new("script.ps1"),
+    ///         r"C:\temp\script.ps1",
+    ///         cancel,
+    ///     )
+    ///     .await?;
+    /// println!("{bytes} bytes");
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`upload_file`](Self::upload_file), and
+    /// [`WinrmError::Cancelled`] when `cancel` is cancelled before the upload
+    /// completes.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, host, cancel),
+        fields(host = %crate::transport::log_host(host))
+    )]
+    pub async fn upload_file_with_cancel(
+        &self,
+        host: &str,
+        local_path: &Path,
+        remote_path: &str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<u64, WinrmError> {
+        validate_remote_path_for(remote_path, self.remote_path_policy)?;
+        if cancel.is_cancelled() {
+            return Err(WinrmError::Cancelled);
+        }
+        self.upload_file_until(host, local_path, remote_path, cancelled(cancel), true)
+            .await
+    }
+
+    /// Upload lifecycle shared by [`upload_file`](Self::upload_file),
+    /// [`upload_file_with_timeout`](Self::upload_file_with_timeout), and
+    /// [`upload_file_with_cancel`](Self::upload_file_with_cancel).
+    async fn upload_file_until(
+        &self,
+        host: &str,
+        local_path: &Path,
+        remote_path: &str,
+        stop: impl Future<Output = WinrmError>,
+        stoppable: bool,
+    ) -> Result<u64, WinrmError> {
         validate_remote_path_for(remote_path, self.remote_path_policy)?;
 
-        let data = read_local(local_path).await?;
-
         let escaped_path = escape_ps_single_quoted(remote_path);
-        // Checked before the shell is opened: a path too long for any chunk
-        // fails without a round trip.
-        upload_chunk_len(&escaped_path, self.remote_path_policy)?;
+        // Checked before reading or opening a shell: a path too long for any
+        // chunk fails without local I/O or a round trip.
+        let chunk_len = upload_chunk_len(&escaped_path, self.remote_path_policy)?;
 
-        let shell = self.open_shell(host).await?;
+        let mut stop = pin!(stop);
+        if let Some(reason) = poll_stop(stop.as_mut()).await {
+            return Err(reason);
+        }
+
+        let data = tokio::select! {
+            biased;
+            result = read_local(local_path) => result?,
+            reason = &mut stop => return Err(reason),
+        };
+
+        // Re-check `stop` before opening a shell: if `read_local` won the
+        // biased race just as `stop` became ready, nothing has been sent yet
+        // and we must not put a Create on the wire just to delete it.
+        if let Some(reason) = poll_stop(stop.as_mut()).await {
+            return Err(reason);
+        }
+
+        let mut open = pin!(self.open_shell(host));
+        let mut open_polled = false;
+        let outcome = {
+            let mut open_fut = std::future::poll_fn(|cx| {
+                open_polled = true;
+                open.as_mut().poll(cx)
+            });
+            tokio::select! {
+                biased;
+                reason = &mut stop => Err(reason),
+                opened = &mut open_fut => Ok(opened),
+            }
+        };
+        let shell = match outcome {
+            Ok(opened) => opened?,
+            Err(reason) => {
+                // Only drain Create if it was actually polled and may be on the
+                // wire; otherwise nothing was sent.
+                if open_polled {
+                    let budget = self.cleanup_budget();
+                    if let Ok(shell) = crate::client::bounded(budget, &mut open).await
+                        && let Err(e) = crate::client::bounded(budget, shell.close()).await
+                    {
+                        tracing::debug!(error = %e, "failed to delete upload shell (best-effort)");
+                    }
+                }
+                return Err(reason);
+            }
+        };
         let total = byte_count(data.len());
 
-        let uploaded = self.upload_chunks(&shell, &data, &escaped_path).await;
-        let closed = match &uploaded {
-            Ok(()) => shell.close().await,
-            Err(_) => crate::client::bounded(self.cleanup_budget(), shell.close()).await,
+        let uploaded = {
+            let send = self.upload_chunks(&shell, &data, &escaped_path, chunk_len);
+            tokio::select! {
+                biased;
+                result = send => result,
+                reason = &mut stop => Err(reason),
+            }
+        };
+        let closed = if uploaded.is_ok() && !stoppable {
+            shell.close().await
+        } else {
+            crate::client::bounded(self.cleanup_budget(), shell.close()).await
         };
         if let Err(e) = closed {
             tracing::debug!(error = %e, "failed to delete upload shell (best-effort)");
@@ -379,18 +580,19 @@ impl WinrmClient {
         uploaded.map(|()| total)
     }
 
-    /// Send `data` to `escaped_path` in `shell`, one command per chunk.
+    /// Send `data` to `escaped_path` in `shell`, one command per chunk of
+    /// `chunk_len` raw bytes.
     ///
-    /// Does not close the shell: [`upload_file`](Self::upload_file) deletes it
-    /// whatever the outcome.
+    /// Does not close the shell: [`upload_file_until`](Self::upload_file_until)
+    /// deletes it whatever the outcome.
     async fn upload_chunks(
         &self,
         shell: &Shell<'_>,
         data: &[u8],
         escaped_path: &str,
+        chunk_len: usize,
     ) -> Result<(), WinrmError> {
         let policy = self.remote_path_policy;
-        let chunk_len = upload_chunk_len(escaped_path, policy)?;
         for (i, chunk) in chunks_to_send(data, chunk_len).into_iter().enumerate() {
             let b64 = B64.encode(chunk);
 
@@ -415,7 +617,20 @@ impl WinrmClient {
     /// Built on [`run_command`](Self::run_command), it has no overall
     /// time limit; use
     /// [`download_file_with_timeout`](Self::download_file_with_timeout) to
-    /// bound it.
+    /// bound it or
+    /// [`download_file_with_cancel`](Self::download_file_with_cancel) to
+    /// cancel it cooperatively.
+    ///
+    /// # Size limit
+    ///
+    /// The remote script reads the entire file into memory and prints it as
+    /// base64 on stdout (~4/3 size expansion), which the client buffers before
+    /// decoding and writing `local_path`. With the default
+    /// [`WinrmConfig::max_output_bytes`](crate::WinrmConfig::max_output_bytes)
+    /// of 64 MiB, the practical raw-file ceiling is **~48 MiB**; larger files
+    /// fail with [`WinrmError::OutputLimit`] unless `max_output_bytes` is
+    /// raised or set to `None` (keeping both host and client memory budgets in
+    /// mind).
     ///
     /// The transfer script runs
     /// `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive`:
@@ -491,7 +706,14 @@ impl WinrmClient {
     /// refusal of the path under the policy (the error quotes its stderr), when
     /// what it printed is not base64, or when `local_path` is refused or
     /// cannot be written. Otherwise the errors of
-    /// [`run_command`](Self::run_command).
+    /// [`run_command`](Self::run_command), including [`WinrmError::OutputLimit`]
+    /// when the base64 output exceeds `max_output_bytes` (~48 MiB raw by
+    /// default).
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, host),
+        fields(host = %crate::transport::log_host(host))
+    )]
     pub async fn download_file(
         &self,
         host: &str,
@@ -504,16 +726,14 @@ impl WinrmClient {
         let output = self
             .run_command(host, POWERSHELL_EXE, &transfer_args(&encoded))
             .await?;
-        let data = decode_download(&output)?;
-        let total = byte_count(data.len());
-        store_download(local_path, data).await?;
-        Ok(total)
+        finish_download(local_path, &output).await
     }
 
     /// Download a file from a remote Windows host, giving up after `timeout`.
     ///
-    /// Like [`download_file`](Self::download_file), but the remote read must
-    /// finish within `timeout`, as for
+    /// Like [`download_file`](Self::download_file) (including its ~48 MiB
+    /// practical raw-file ceiling under the default 64 MiB `max_output_bytes`),
+    /// but the remote read must finish within `timeout`, as for
     /// [`run_powershell_with_timeout`](Self::run_powershell_with_timeout):
     /// on expiry the shell is deleted and [`WinrmError::Timeout`] is returned
     /// with `timeout` rounded up to whole seconds. The limit covers the
@@ -521,8 +741,8 @@ impl WinrmClient {
     /// file is created or modified on timeout.
     ///
     /// The local file is written as `download_file` writes it, and the same
-    /// cautions apply; see its documentation, including its `# Security`
-    /// section.
+    /// cautions apply; see its documentation, including its `# Size limit` and
+    /// `# Security` sections.
     ///
     /// Returns the number of bytes downloaded.
     ///
@@ -559,7 +779,7 @@ impl WinrmClient {
         host: &str,
         remote_path: &str,
         local_path: &Path,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) -> Result<u64, WinrmError> {
         validate_remote_path_for(remote_path, self.remote_path_policy)?;
         let script = download_script(remote_path, self.remote_path_policy);
@@ -567,10 +787,112 @@ impl WinrmClient {
         let output = self
             .run_command_with_timeout(host, POWERSHELL_EXE, &transfer_args(&encoded), timeout)
             .await?;
-        let data = decode_download(&output)?;
-        let total = byte_count(data.len());
-        store_download(local_path, data).await?;
-        Ok(total)
+        finish_download(local_path, &output).await
+    }
+
+    /// Download a file from a remote Windows host, with cooperative
+    /// cancellation via a [`CancellationToken`](crate::CancellationToken).
+    ///
+    /// Like [`download_file`](Self::download_file) (including its ~48 MiB
+    /// practical raw-file ceiling under the default 64 MiB `max_output_bytes`),
+    /// but cancelling `cancel` terminates the remote read, deletes the remote
+    /// shell (best effort), and returns [`WinrmError::Cancelled`], as for
+    /// [`run_powershell_with_cancel`](Self::run_powershell_with_cancel). A
+    /// token that is already cancelled returns at once without sending
+    /// anything (after checking `remote_path`). Cancellation covers the
+    /// transfer from the host, not the local write that follows it. No local
+    /// file is created or modified on cancellation.
+    ///
+    /// The local file is written as `download_file` writes it, and the same
+    /// cautions apply; see its documentation, including its `# Size limit` and
+    /// `# Security` sections.
+    ///
+    /// Returns the number of bytes downloaded.
+    ///
+    /// # Example
+    /// ```rust,no_run
+    /// # use std::path::Path;
+    /// # use winrm_rs::{CancellationToken, WinrmClient, WinrmConfig, WinrmCredentials, WinrmError};
+    /// # async fn example() -> Result<(), WinrmError> {
+    /// # let client = WinrmClient::new(WinrmConfig::default(), WinrmCredentials::new("u", "p", ""))?;
+    /// let cancel = CancellationToken::new();
+    /// let bytes = client
+    ///     .download_file_with_cancel(
+    ///         "server",
+    ///         r"C:\logs\app.log",
+    ///         Path::new("app.log"),
+    ///         cancel,
+    ///     )
+    ///     .await?;
+    /// println!("{bytes} bytes");
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`download_file`](Self::download_file), and
+    /// [`WinrmError::Cancelled`] when `cancel` is cancelled before the remote
+    /// read ends.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, host, cancel),
+        fields(host = %crate::transport::log_host(host))
+    )]
+    pub async fn download_file_with_cancel(
+        &self,
+        host: &str,
+        remote_path: &str,
+        local_path: &Path,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<u64, WinrmError> {
+        validate_remote_path_for(remote_path, self.remote_path_policy)?;
+        let script = download_script(remote_path, self.remote_path_policy);
+        let encoded = encode_powershell_command(&script);
+        let output = self
+            .run_command_with_cancel(host, POWERSHELL_EXE, &transfer_args(&encoded), cancel)
+            .await?;
+        finish_download(local_path, &output).await
+    }
+}
+
+/// Decode a completed download command's base64 output and write it to
+/// `local_path`, returning the decoded byte count.
+async fn finish_download(local_path: &Path, output: &CommandOutput) -> Result<u64, WinrmError> {
+    let data = decode_download(output)?;
+    let total = byte_count(data.len());
+    store_download(local_path, data).await?;
+    Ok(total)
+}
+
+/// Resolves to [`WinrmError::Timeout`] once `timeout` elapses, matching
+/// [`WinrmClient::run_command_with_timeout`].
+fn deadline_stop(timeout: Duration) -> impl Future<Output = WinrmError> {
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
+    let secs = crate::client::timeout_secs(timeout);
+    async move {
+        match deadline {
+            // A sleep whose deadline is already past is not ready on its
+            // first poll (the timer wheel has to tick), so check first.
+            Some(at) if tokio::time::Instant::now() >= at => {}
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+        WinrmError::Timeout(secs)
+    }
+}
+
+/// Resolves to [`WinrmError::Cancelled`] once `cancel` is cancelled.
+async fn cancelled(cancel: tokio_util::sync::CancellationToken) -> WinrmError {
+    cancel.cancelled().await;
+    WinrmError::Cancelled
+}
+
+/// Return `Some(reason)` if `stop` is already ready on a single poll, without
+/// yielding.
+async fn poll_stop(mut stop: Pin<&mut impl Future<Output = WinrmError>>) -> Option<WinrmError> {
+    match std::future::poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await {
+        Poll::Ready(reason) => Some(reason),
+        Poll::Pending => None,
     }
 }
 

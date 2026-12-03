@@ -47,6 +47,8 @@ pub(crate) enum Fault {
     ErrorCodeAtChallenge(u32),
     /// Answer the Type 3 round with this error code.
     ErrorCodeAtPubKey(u32),
+    /// Advertise this CredSSP protocol version in server `TSRequest` replies.
+    ServerVersion(u32),
     /// Flip one bit of the server mechListMIC checksum.
     TamperedMechListMic,
     /// Send no mechListMIC (and seal the pubKeyAuth at server seq 0).
@@ -486,10 +488,14 @@ fn serve(
             continue;
         } else if ts.pub_key_auth.is_none() {
             // Round 1: NTLM Type 1, answered with the Type 2 challenge.
+            let version = match fault {
+                Fault::ServerVersion(v) => v,
+                _ => VERSION,
+            };
             match fault {
-                Fault::ErrorCodeAtChallenge(code) => asn1::encode_ts_request_error(VERSION, code),
+                Fault::ErrorCodeAtChallenge(code) => asn1::encode_ts_request_error(version, code),
                 _ => asn1::encode_ts_request(
-                    VERSION,
+                    version,
                     Some(&asn1::encode_spnego_response(&type2(), None)),
                     None,
                     None,
@@ -571,6 +577,10 @@ fn authenticate(
         Fault::NoPubKeyAuth => None,
         _ => Some(sealed.as_slice()),
     };
-    let reply = asn1::encode_ts_request(VERSION, nego_token, pub_key_auth, None, None);
+    let version = match fault {
+        Fault::ServerVersion(v) => v,
+        _ => VERSION,
+    };
+    let reply = asn1::encode_ts_request(version, nego_token, pub_key_auth, None, None);
     Some((s, reply))
 }

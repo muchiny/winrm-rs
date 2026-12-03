@@ -22,12 +22,40 @@ fn fixed_rng_hooks_child() {
         create_authenticate_message_internal(&challenge, "u", "p", "", None, None, None, &[])
             .unwrap();
     assert_ne!(*key_a, *key_b);
+    #[cfg(feature = "credssp")]
+    {
+        let type1 = create_negotiate_message_credssp();
+        let type2 = [0u8; 32];
+        let (msg_a, credssp_key_a) = create_authenticate_message_credssp(
+            &challenge,
+            "u",
+            "p",
+            "",
+            "HTTP/host",
+            &type1,
+            &type2,
+        )
+        .unwrap();
+        let (msg_b, credssp_key_b) = create_authenticate_message_credssp(
+            &challenge,
+            "u",
+            "p",
+            "",
+            "HTTP/host",
+            &type1,
+            &type2,
+        )
+        .unwrap();
+        assert_ne!(client_challenge_of(&msg_a), client_challenge_of(&msg_b));
+        assert_ne!(*credssp_key_a, *credssp_key_b);
+    }
     println!("fixed-rng-hooks-child-ran");
 }
 
-// Runs in every build where the hooks are compiled out: debug without
-// `__internal`, and release with or without it (the release-profile job).
-#[cfg(not(all(debug_assertions, feature = "__internal")))]
+// Runs in every build where the hooks are compiled out: debug without both
+// `credssp` and `__internal`, and release with or without them (the
+// release-profile job).
+#[cfg(not(all(debug_assertions, feature = "credssp", feature = "__internal")))]
 #[test]
 fn fixed_rng_hooks_need_the_internal_feature() {
     #[expect(clippy::disallowed_methods, reason = "test-only subprocess")]
@@ -47,6 +75,123 @@ fn fixed_rng_hooks_need_the_internal_feature() {
     assert!(out.status.success(), "{stdout}");
     assert!(
         stdout.contains("fixed-rng-hooks-child-ran"),
+        "child test did not run to its end: {stdout}"
+    );
+}
+
+#[test]
+#[ignore = "child process of http_ntlm_ignores_credssp_debug_hooks"]
+fn http_ntlm_ignores_credssp_debug_hooks_child() {
+    let challenge = decode_challenge_header(&crate::test_ntlm_server::challenge_header()).unwrap();
+    let type1 = create_negotiate_message();
+    let type2 = [0u8; 32];
+    let fixed_cc = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+    let fixed_rsk = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ];
+    let (msg_a, key_a) = create_authenticate_message_http(
+        &challenge,
+        "u",
+        "p",
+        "",
+        &type1,
+        &type2,
+        "HTTP/host",
+        None,
+        &[],
+    )
+    .unwrap();
+    let (msg_b, key_b) = create_authenticate_message_http(
+        &challenge,
+        "u",
+        "p",
+        "",
+        &type1,
+        &type2,
+        "HTTP/host",
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_ne!(client_challenge_of(&msg_a), client_challenge_of(&msg_b));
+    assert_ne!(client_challenge_of(&msg_a), fixed_cc);
+    assert_ne!(*key_a, *key_b);
+    assert_ne!(*key_a, fixed_rsk);
+    println!("http-ntlm-ignores-credssp-hooks-ran");
+}
+
+/// Even in debug builds with `credssp` and `__internal`, `CREDSSP_FIXED_CC`,
+/// `CREDSSP_FIXED_RSK`, and `CREDSSP_DEBUG` never affect HTTP/HTTPS NTLM.
+#[test]
+fn http_ntlm_ignores_credssp_debug_hooks() {
+    #[expect(clippy::disallowed_methods, reason = "test-only subprocess")]
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ntlm::messages::tests::http_ntlm_ignores_credssp_debug_hooks_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CREDSSP_FIXED_CC", "0011223344556677")
+        .env("CREDSSP_FIXED_RSK", "00112233445566778899aabbccddeeff")
+        .env("CREDSSP_DEBUG", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("http-ntlm-ignores-credssp-hooks-ran"),
+        "child test did not run to its end: {stdout}"
+    );
+    assert!(
+        !stderr.contains("[CREDSSP_DEBUG]"),
+        "CREDSSP_DEBUG leaked from HTTP NTLM: {stderr}"
+    );
+}
+
+#[cfg(all(debug_assertions, feature = "credssp", feature = "__internal"))]
+#[test]
+#[ignore = "child process of credssp_honours_fixed_rng_hooks_in_debug_internal"]
+fn credssp_honours_fixed_rng_hooks_in_debug_internal_child() {
+    let challenge = build_test_challenge_for_credssp();
+    let type1 = create_negotiate_message_credssp();
+    let type2 = [0u8; 32];
+    let fixed_cc = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+    let fixed_rsk = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ];
+    let (msg, key) =
+        create_authenticate_message_credssp(&challenge, "u", "p", "", "HTTP/host", &type1, &type2)
+            .unwrap();
+    assert_eq!(client_challenge_of(&msg), fixed_cc);
+    assert_eq!(*key, fixed_rsk);
+    println!("credssp-honours-fixed-rng-hooks-ran");
+}
+
+#[cfg(all(debug_assertions, feature = "credssp", feature = "__internal"))]
+#[test]
+fn credssp_honours_fixed_rng_hooks_in_debug_internal() {
+    #[expect(clippy::disallowed_methods, reason = "test-only subprocess")]
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ntlm::messages::tests::credssp_honours_fixed_rng_hooks_in_debug_internal_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CREDSSP_FIXED_CC", "0011223344556677")
+        .env("CREDSSP_FIXED_RSK", "00112233445566778899aabbccddeeff")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("credssp-honours-fixed-rng-hooks-ran"),
         "child test did not run to its end: {stdout}"
     );
 }
@@ -684,8 +829,25 @@ fn create_authenticate_message_credssp_domain_sb_uses_display_domain() {
     let type1 = create_negotiate_message_credssp();
     let type2_bytes = vec![0u8; 32];
 
-    // pass non-empty domain to hash
-    let (msg, _) = create_authenticate_message_credssp(
+    // Local account (empty domain): Domain SB is 0 bytes.
+    let (local_msg, _) = create_authenticate_message_credssp(
+        &challenge,
+        "vagrant",
+        "vagrant",
+        "",
+        "HTTP/host",
+        &type1,
+        &type2_bytes,
+    )
+    .unwrap();
+    let local_dom_len = u16::from_le_bytes([local_msg[28], local_msg[29]]);
+    assert_eq!(
+        local_dom_len, 0,
+        "Type 3 Domain SB should be empty for a local account"
+    );
+
+    // AD domain account: Domain SB carries UTF-16LE `domain` matching NTOWFv2.
+    let (domain_msg, _) = create_authenticate_message_credssp(
         &challenge,
         "vagrant",
         "vagrant",
@@ -695,9 +857,14 @@ fn create_authenticate_message_credssp_domain_sb_uses_display_domain() {
         &type2_bytes,
     )
     .unwrap();
-    // Domain SB at offset 28: should be 0 because display_domain is empty
-    let dom_len = u16::from_le_bytes([msg[28], msg[29]]);
-    assert_eq!(dom_len, 0, "Type 3 Domain SB should be empty for CredSSP");
+    let dom_len = usize::from(u16::from_le_bytes([domain_msg[28], domain_msg[29]]));
+    let dom_off =
+        usize::try_from(u32::from_le_bytes(domain_msg[32..36].try_into().unwrap())).unwrap();
+    assert_eq!(
+        &domain_msg[dom_off..dom_off + dom_len],
+        to_utf16le("DOMAIN").as_slice(),
+        "Type 3 Domain SB should carry UTF-16LE domain matching NTOWFv2"
+    );
 }
 
 #[test]
@@ -830,6 +997,7 @@ fn full(
         mic_input: Some((&create_negotiate_message(), &[0u8; 32])),
         target_name: Some(spn),
         workstation: workstation(),
+        allow_credssp_debug_hooks: false,
     })
 }
 

@@ -1,5 +1,6 @@
 //! SOAP envelope builders for WS-Management shell lifecycle operations.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use uuid::Uuid;
@@ -11,7 +12,43 @@ use super::namespaces::{
     WQL_DIALECT,
 };
 
-/// Escape special XML characters to prevent injection in SOAP envelopes.
+/// Whether `c` is a legal XML 1.0 character (W3C XML 1.0 §2.2).
+///
+/// Rust's `char` already excludes UTF-16 surrogates (`U+D800..=U+DFFF`), so the
+/// only disallowed scalar values are C0 controls other than TAB, LF, CR
+/// (`U+0000..=U+0008`, `U+000B`, `U+000C`, `U+000E..=U+001F`) and the two
+/// noncharacters `U+FFFE` and `U+FFFF`.
+pub(crate) const fn is_valid_xml_1_0_char(c: char) -> bool {
+    !matches!(
+        c,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{FFFE}'
+            | '\u{FFFF}'
+    )
+}
+
+/// Reject text carrying a character disallowed by W3C XML 1.0 §2.2.
+///
+/// Used at fallible `WinrmClient` and `Shell` boundaries so a caller never
+/// silently runs a command or query with characters replaced by `U+FFFD`.
+pub(crate) fn validate_xml_1_0_text(
+    field: &str,
+    value: &str,
+) -> Result<(), crate::error::WinrmError> {
+    if let Some(bad) = value.chars().find(|&c| !is_valid_xml_1_0_char(c)) {
+        return Err(crate::error::WinrmError::Config(format!(
+            "{field} contains illegal XML 1.0 character U+{:04X}",
+            u32::from(bad)
+        )));
+    }
+    Ok(())
+}
+
+/// Escape special XML characters to prevent injection in SOAP envelopes,
+/// replacing any character disallowed by W3C XML 1.0 §2.2 with `U+FFFD`.
 pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -21,6 +58,7 @@ pub(crate) fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if !is_valid_xml_1_0_char(c) => out.push(char::REPLACEMENT_CHARACTER),
             _ => out.push(c),
         }
     }
@@ -75,27 +113,10 @@ pub(crate) fn request_action(envelope: &str) -> Option<&str> {
         .map(|(action, _)| action)
 }
 
-/// Build the common SOAP envelope header.
+/// Build the common SOAP envelope header for a given `ResourceURI`.
 ///
 /// Most WS-Management operations share the same header structure.
 /// This helper avoids duplicating ~15 lines of XML across 7+ functions.
-fn build_header(
-    endpoint: &str,
-    action: &str,
-    shell_id: Option<&str>,
-    timeout_secs: u64,
-    max_envelope_size: u32,
-) -> String {
-    build_header_for(
-        endpoint,
-        action,
-        RESOURCE_URI_CMD,
-        shell_id,
-        timeout_secs,
-        max_envelope_size,
-    )
-}
-
 fn build_header_for(
     endpoint: &str,
     action: &str,
@@ -137,6 +158,34 @@ fn build_header_for(
     )
 }
 
+/// Build the common SOAP envelope header with a `<wsman:OptionSet>` block
+/// placed directly inside `<s:Header>` before `</s:Header>`.
+fn build_header_with_options(
+    endpoint: &str,
+    action: &str,
+    resource_uri: &str,
+    shell_id: Option<&str>,
+    timeout_secs: u64,
+    max_envelope_size: u32,
+    option_set: &str,
+) -> String {
+    let header = build_header_for(
+        endpoint,
+        action,
+        resource_uri,
+        shell_id,
+        timeout_secs,
+        max_envelope_size,
+    );
+    // `header` ends with `\n  </s:Header>` and every interpolated value inside
+    // it is XML-escaped, so `</s:Header>` appears only once.
+    header.replacen(
+        "\n  </s:Header>",
+        &format!("\n{option_set}\n  </s:Header>"),
+        1,
+    )
+}
+
 /// Build a WS-Management Create Shell SOAP envelope (MS-WSMV 3.1.4.1).
 ///
 /// The returned XML creates a `cmd` shell with configurable codepage, optional
@@ -147,15 +196,22 @@ fn build_header_for(
 /// * `endpoint` -- full WinRM URL, e.g. `http://host:5985/wsman`
 /// * `config` -- WinRM configuration containing shell options
 pub(crate) fn create_shell_request(endpoint: &str, config: &crate::config::WinrmConfig) -> String {
-    let header = build_header(
+    let codepage = config.codepage;
+    let option_set = format!(
+        r#"    <wsman:OptionSet xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+      <wsman:Option Name="WINRS_NOPROFILE">TRUE</wsman:Option>
+      <wsman:Option Name="WINRS_CODEPAGE">{codepage}</wsman:Option>
+    </wsman:OptionSet>"#
+    );
+    let header = build_header_with_options(
         endpoint,
         ACTION_CREATE,
+        RESOURCE_URI_CMD,
         None,
         config.operation_timeout_secs,
         config.max_envelope_size,
+        &option_set,
     );
-
-    let codepage = config.codepage;
 
     let working_dir = config.working_directory.as_deref().map_or_default(|dir| {
         format!(
@@ -185,19 +241,15 @@ pub(crate) fn create_shell_request(endpoint: &str, config: &crate::config::Winrm
         .map_or_default(|secs| format!("\n      <rsp:IdleTimeOut>PT{secs}S</rsp:IdleTimeOut>"));
 
     format!(
-        r#"<s:Envelope {NS_DECL_WITH_RSP}>
+        r"<s:Envelope {NS_DECL_WITH_RSP}>
 {header}
-    <wsman:OptionSet xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
-      <wsman:Option Name="WINRS_NOPROFILE">TRUE</wsman:Option>
-      <wsman:Option Name="WINRS_CODEPAGE">{codepage}</wsman:Option>
-    </wsman:OptionSet>
   <s:Body>
     <rsp:Shell>
       <rsp:InputStreams>stdin</rsp:InputStreams>
       <rsp:OutputStreams>stdout stderr</rsp:OutputStreams>{working_dir}{env_block}{idle_timeout}
     </rsp:Shell>
   </s:Body>
-</s:Envelope>"#
+</s:Envelope>"
     )
 }
 
@@ -218,27 +270,20 @@ pub(crate) fn create_psrp_shell_request(
     ps_resource_uri: &str,
     shell_id: &str,
 ) -> String {
-    let header = build_header_for(
+    let header_with_options = build_header_with_options(
         endpoint,
         ACTION_CREATE,
         ps_resource_uri,
         None,
         config.operation_timeout_secs,
         config.max_envelope_size,
+        r#"    <wsman:OptionSet s:mustUnderstand="true">
+      <wsman:Option Name="protocolversion" MustComply="true">2.3</wsman:Option>
+    </wsman:OptionSet>"#,
     );
     let idle_timeout = config
         .idle_timeout_secs
         .map_or_default(|secs| format!("\n      <rsp:IdleTimeOut>PT{secs}S</rsp:IdleTimeOut>"));
-
-    // `header` ends with `</s:Header>` — insert the OptionSet before it.
-    let header_with_options = header.replace(
-        "</s:Header>",
-        r#"
-    <wsman:OptionSet s:mustUnderstand="true">
-      <wsman:Option Name="protocolversion" MustComply="true">2.3</wsman:Option>
-    </wsman:OptionSet>
-  </s:Header>"#,
-    );
     // Escape ShellId defensively. The crate generates ShellIds via
     // uuid::Uuid::new_v4() so the value is currently always ASCII
     // [0-9a-f-], but escaping costs nothing and survives future
@@ -318,13 +363,16 @@ pub(crate) fn receive_psrp_request(
     max_envelope_size: u32,
     resource_uri: &str,
 ) -> String {
-    let header = build_header_for(
+    let header_with_opts = build_header_with_options(
         endpoint,
         ACTION_RECEIVE,
         resource_uri,
         Some(shell_id),
         timeout_secs,
         max_envelope_size,
+        r#"    <wsman:OptionSet s:mustUnderstand="true">
+      <wsman:Option Name="WSMAN_CMDSHELL_OPTION_KEEPALIVE">True</wsman:Option>
+    </wsman:OptionSet>"#,
     );
     let stream = match command_id {
         Some(cid) => format!(
@@ -333,15 +381,6 @@ pub(crate) fn receive_psrp_request(
         ),
         None => "<rsp:DesiredStream>stdout</rsp:DesiredStream>".into(),
     };
-    // Insert KEEPALIVE option inside the header (before </s:Header>).
-    let header_with_opts = header.replace(
-        "</s:Header>",
-        r#"
-    <wsman:OptionSet s:mustUnderstand="true">
-      <wsman:Option Name="WSMAN_CMDSHELL_OPTION_KEEPALIVE">True</wsman:Option>
-    </wsman:OptionSet>
-  </s:Header>"#,
-    );
     format!(
         r"<s:Envelope {NS_DECL_WITH_RSP}>
 {header_with_opts}
@@ -359,6 +398,7 @@ pub(crate) fn receive_psrp_request(
 /// Runs the given command with optional arguments inside an existing shell
 /// identified by `shell_id`. Returns XML containing the command line and
 /// arguments as `<rsp:Arguments>` elements.
+#[cfg(any(test, feature = "__internal"))]
 pub(crate) fn execute_command_request(
     endpoint: &str,
     shell_id: &str,
@@ -425,6 +465,7 @@ pub(crate) fn execute_command_request_with_uri(
 /// Requests stdout and stderr stream data for the given `command_id` within
 /// `shell_id`. The server returns base64-encoded stream chunks and a
 /// `CommandState` indicating whether the command has finished.
+#[cfg(any(test, feature = "__internal"))]
 pub(crate) fn receive_output_request(
     endpoint: &str,
     shell_id: &str,
@@ -476,6 +517,7 @@ pub(crate) fn receive_output_request_with_uri(
 /// Sends a terminate signal to the command identified by `command_id` within
 /// `shell_id`. This is a best-effort request typically sent before deleting
 /// the shell.
+#[cfg(any(test, feature = "__internal"))]
 pub(crate) fn signal_terminate_request(
     endpoint: &str,
     shell_id: &str,
@@ -483,23 +525,34 @@ pub(crate) fn signal_terminate_request(
     timeout_secs: u64,
     max_envelope_size: u32,
 ) -> String {
-    let header = build_header(
+    signal_terminate_request_with_uri(
         endpoint,
-        ACTION_SIGNAL,
-        Some(shell_id),
+        shell_id,
+        command_id,
+        RESOURCE_URI_CMD,
         timeout_secs,
         max_envelope_size,
-    );
-    let escaped_command_id = xml_escape(command_id);
-    format!(
-        r#"<s:Envelope {NS_DECL_WITH_RSP}>
-{header}
-  <s:Body>
-    <rsp:Signal CommandId="{escaped_command_id}">
-      <rsp:Code>{SIGNAL_TERMINATE}</rsp:Code>
-    </rsp:Signal>
-  </s:Body>
-</s:Envelope>"#
+    )
+}
+
+/// Build a WS-Management Signal (terminate) SOAP envelope for a specific
+/// `ResourceURI`.
+pub(crate) fn signal_terminate_request_with_uri(
+    endpoint: &str,
+    shell_id: &str,
+    command_id: &str,
+    resource_uri: &str,
+    timeout_secs: u64,
+    max_envelope_size: u32,
+) -> String {
+    signal_request(
+        endpoint,
+        shell_id,
+        command_id,
+        SIGNAL_TERMINATE,
+        resource_uri,
+        timeout_secs,
+        max_envelope_size,
     )
 }
 
@@ -677,14 +730,36 @@ pub(crate) fn send_psrp_request(
     )
 }
 
-/// Build a WS-Management Signal (Ctrl+C) SOAP envelope.
+/// Build a WS-Management Signal (Ctrl+C) SOAP envelope for the default `cmd`
+/// `ResourceURI`.
 ///
 /// Sends a Ctrl+C signal to the command identified by `command_id` within
 /// `shell_id`, requesting graceful interruption.
+#[cfg(test)]
 pub(crate) fn signal_ctrl_c_request(
     endpoint: &str,
     shell_id: &str,
     command_id: &str,
+    timeout_secs: u64,
+    max_envelope_size: u32,
+) -> String {
+    signal_ctrl_c_request_with_uri(
+        endpoint,
+        shell_id,
+        command_id,
+        RESOURCE_URI_CMD,
+        timeout_secs,
+        max_envelope_size,
+    )
+}
+
+/// Build a WS-Management Signal (Ctrl+C) SOAP envelope for a specific
+/// `ResourceURI`.
+pub(crate) fn signal_ctrl_c_request_with_uri(
+    endpoint: &str,
+    shell_id: &str,
+    command_id: &str,
+    resource_uri: &str,
     timeout_secs: u64,
     max_envelope_size: u32,
 ) -> String {
@@ -693,7 +768,7 @@ pub(crate) fn signal_ctrl_c_request(
         shell_id,
         command_id,
         SIGNAL_CTRL_C,
-        RESOURCE_URI_CMD,
+        resource_uri,
         timeout_secs,
         max_envelope_size,
     )
@@ -753,6 +828,17 @@ fn signal_request(
     )
 }
 
+/// Build the WMI wildcard `ResourceURI` for `wql_namespace` (`root/cimv2`
+/// when `None`).
+fn wmi_resource_uri(wql_namespace: Option<&str>) -> Cow<'static, str> {
+    match wql_namespace {
+        Some(ns) => Cow::Owned(format!(
+            "http://schemas.microsoft.com/wbem/wsman/1/wmi/{ns}/*"
+        )),
+        None => Cow::Borrowed(RESOURCE_URI_WMI),
+    }
+}
+
 /// Build a WS-Enumeration Enumerate request with a WQL filter (MS-WSMV).
 ///
 /// Used to query WMI classes via WQL (e.g., `SELECT * FROM Win32_Service`).
@@ -764,8 +850,7 @@ pub(crate) fn enumerate_wql_request(
     timeout_secs: u64,
     max_envelope_size: u32,
 ) -> String {
-    let ns = wql_namespace.unwrap_or("root/cimv2");
-    let resource_uri = format!("http://schemas.microsoft.com/wbem/wsman/1/wmi/{ns}/*");
+    let resource_uri = wmi_resource_uri(wql_namespace);
     let header = build_header_for(
         endpoint,
         ACTION_ENUMERATE,
@@ -790,17 +875,38 @@ pub(crate) fn enumerate_wql_request(
     )
 }
 
-/// Build a WS-Enumeration Pull request to continue a WQL enumeration.
+/// Build a WS-Enumeration Pull request to continue a WQL enumeration in the
+/// default `root/cimv2` namespace.
+#[cfg(any(test, feature = "__internal"))]
 pub(crate) fn pull_request(
     endpoint: &str,
     enumeration_context: &str,
     timeout_secs: u64,
     max_envelope_size: u32,
 ) -> String {
+    pull_request_for(
+        endpoint,
+        enumeration_context,
+        None,
+        timeout_secs,
+        max_envelope_size,
+    )
+}
+
+/// Build a WS-Enumeration Pull request to continue a WQL enumeration in the
+/// given WMI namespace (`root/cimv2` when `None`).
+pub(crate) fn pull_request_for(
+    endpoint: &str,
+    enumeration_context: &str,
+    wql_namespace: Option<&str>,
+    timeout_secs: u64,
+    max_envelope_size: u32,
+) -> String {
+    let resource_uri = wmi_resource_uri(wql_namespace);
     let header = build_header_for(
         endpoint,
         ACTION_PULL,
-        RESOURCE_URI_WMI,
+        &resource_uri,
         None,
         timeout_secs,
         max_envelope_size,

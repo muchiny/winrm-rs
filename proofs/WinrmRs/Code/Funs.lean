@@ -163,12 +163,37 @@ def asn1.decode_length
             ok (core.result.Result.Err (error.CredSspError.Asn1Decode s))
           | some p1 =>
             let (len_bytes, after) := p1
-            let i1 ← core.slice.Slice.iter len_bytes
-            let len ←
-              core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.fold
-                asn1.decode_length.closure.Insts.CoreOpsFunctionFnMutPairUsizeShared0U8Usize
-                i1 0#usize ()
-            ok (core.result.Result.Ok (len, after))
+            let o2 ← core.slice.Slice.split_first len_bytes
+            match o2 with
+            | none =>
+              let s ←
+                core.convert.IntoFrom.into
+                  alloc.string.String.Insts.CoreConvertFromShared0Str (toStr
+                  "invalid length encoding")
+              ok (core.result.Result.Err (error.CredSspError.Asn1Decode s))
+            | some p2 =>
+              let (first_len_byte, _) := p2
+              if first_len_byte = 0#u8
+              then
+                let s ←
+                  core.convert.IntoFrom.into
+                    alloc.string.String.Insts.CoreConvertFromShared0Str (toStr
+                    "non-minimal DER length")
+                ok (core.result.Result.Err (error.CredSspError.Asn1Decode s))
+              else
+                let i1 ← core.slice.Slice.iter len_bytes
+                let len ←
+                  core.slice.iter.Iter.Insts.CoreIterTraitsIteratorIteratorSharedAT.fold
+                    asn1.decode_length.closure.Insts.CoreOpsFunctionFnMutPairUsizeShared0U8Usize
+                    i1 0#usize ()
+                if len < 128#usize
+                then
+                  let s ←
+                    core.convert.IntoFrom.into
+                      alloc.string.String.Insts.CoreConvertFromShared0Str
+                      (toStr "non-minimal DER length")
+                  ok (core.result.Result.Err (error.CredSspError.Asn1Decode s))
+                else ok (core.result.Result.Ok (len, after))
         else
           let s ←
             core.convert.IntoFrom.into

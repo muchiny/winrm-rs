@@ -1606,7 +1606,7 @@ async fn logs_of_a_host_with_userinfo_do_not_carry_the_password() {
     .unwrap();
     let host = "admin:hunter2@127.0.0.1";
     let sent = transport
-        .send_soap(host, "<s:Envelope/>".into(), None)
+        .send_soap_with_retry(host, "<s:Envelope/>".into())
         .await;
     assert!(
         matches!(&sent, Err(WinrmError::Config(m)) if m.contains("invalid host")),
@@ -3543,7 +3543,7 @@ async fn ntlm_over_tls_type3_carries_mic_flags_target_name_and_zero_lm() {
     );
     assert_eq!(
         av(0x0009).map(|v| from_utf16le(&v)),
-        Some(format!("http/127.0.0.1:{port}"))
+        Some("HTTP/127.0.0.1".to_string())
     );
     assert_eq!(av(0x000A), Some(cbt_of(EC_CERT_PEM).to_vec()));
 }
@@ -3605,7 +3605,7 @@ async fn ntlm_over_tls_without_a_peer_certificate_fails_closed() {
         Duration::from_secs(20),
         transport
             .ntlm_auth()
-            .send_with_binding(&http, None, &url, "<soap/>"),
+            .send_with_binding(&http, None, None, &url, "<soap/>"),
     )
     .await
     .expect("did not finish in 20 s");
@@ -3641,16 +3641,16 @@ async fn ntlm_cbt_comes_from_the_response_tls_details() {
         .build()
         .unwrap();
     let url = format!("https://127.0.0.1:{port}/wsman");
-    let reply = tokio::time::timeout(
+    let (reply, _) = tokio::time::timeout(
         Duration::from_secs(20),
         transport
             .ntlm_auth()
-            .send_with_binding(&http, None, &url, "<soap/>"),
+            .send_with_binding(&http, None, None, &url, "<soap/>"),
     )
     .await
     .expect("did not finish in 20 s")
     .unwrap();
-    assert_eq!(reply, "<ok/>");
+    assert_eq!(reply.into_result().unwrap(), "<ok/>");
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1);
     assert_eq!(type3_channel_bindings(&seen[0]), Some(cbt_of(RSA_CERT_PEM)));
@@ -3693,8 +3693,9 @@ async fn assert_impostor_refused(
                 .unwrap();
             transport
                 .ntlm_auth()
-                .send_with_binding(&http, None, &url, "<soap/>")
+                .send_with_binding(&http, None, None, &url, "<soap/>")
                 .await
+                .and_then(|(reply, _)| reply.into_result())
         }
     };
     let result = tokio::time::timeout(Duration::from_secs(20), send)
@@ -4531,14 +4532,10 @@ fn route_follows_method_mode_and_scheme() {
             Route::CredSsp
         );
     }
-    for r in [
-        Route::Sealed,
-        Route::NtlmOverTls,
-        Route::KerberosOverTls,
-        Route::CredSsp,
-    ] {
+    for r in [Route::Sealed, Route::NtlmOverTls, Route::KerberosOverTls] {
         assert!(r.needs_conn_slot(), "{r:?}");
     }
+    assert_eq!(Route::CredSsp.needs_conn_slot(), cfg!(feature = "credssp"));
     for r in [
         Route::Basic,
         Route::Certificate,
@@ -4557,11 +4554,61 @@ fn route_follows_method_mode_and_scheme() {
 #[tokio::test]
 async fn ntlm_handshake_fails_closed_when_the_client_saw_two_certificates() {
     use crate::test_pki::{EC_CERT_PEM, EC_KEY_PKCS8_PEM, RSA_CERT_PEM, RSA_KEY_PKCS1_PEM};
-    let (port_a, seen_a) = spawn_ntlm_tls_server(EC_CERT_PEM, EC_KEY_PKCS8_PEM);
+    let (port_a, _seen_a) = spawn_ntlm_tls_server(EC_CERT_PEM, EC_KEY_PKCS8_PEM);
     let (port_b, seen_b) = spawn_ntlm_tls_server(RSA_CERT_PEM, RSA_KEY_PKCS1_PEM);
     let transport = ntlm_tls_transport(port_a, spawn_connect_proxy());
     // Both servers are "127.0.0.1" (different ports): the same target
-    // name for the client's certificate record.
+    // name for the client's certificate record. Two unpinned requests
+    // record both certificates (`Captured::Several`) before NTLM pins one.
+    let conn = transport.new_conn("127.0.0.1").unwrap();
+    for port in [port_a, port_b] {
+        let url = format!("https://127.0.0.1:{port}/wsman");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            conn.http
+                .post(&url)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("did not finish in 20 s");
+    }
+    let url_b = format!("https://127.0.0.1:{port_b}/wsman");
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        transport.ntlm_auth().send_with_binding(
+            &conn.http,
+            conn.cert.as_ref(),
+            None,
+            &url_b,
+            "<soap/>",
+        ),
+    )
+    .await
+    .expect("did not finish in 20 s");
+    assert!(
+        matches!(
+            &result,
+            Err(WinrmError::Authentication(m)) if m.contains("several server certificates")
+        ),
+        "got: {result:?}"
+    );
+    assert!(seen_b.lock().unwrap().is_empty(), "no Type 3 may reach B");
+}
+
+/// Once an NTLM-over-TLS Type 2 succeeds on a dedicated connection, its
+/// verifier is pinned to that server's certificate: a later handshake on the
+/// same client to a server presenting another certificate is refused at the
+/// TLS handshake before any HTTP byte goes out.
+#[tokio::test]
+async fn ntlm_over_tls_pins_peer_certificate_on_type2() {
+    use crate::test_pki::{EC_CERT_PEM, EC_KEY_PKCS8_PEM, RSA_CERT_PEM, RSA_KEY_PKCS1_PEM};
+    let (port_a, seen_a) = spawn_ntlm_tls_server(EC_CERT_PEM, EC_KEY_PKCS8_PEM);
+    let (port_b, seen_b) = spawn_ntlm_tls_server(RSA_CERT_PEM, RSA_KEY_PKCS1_PEM);
+    let transport = ntlm_tls_transport(port_a, spawn_connect_proxy());
     let conn = transport.new_conn("127.0.0.1").unwrap();
     let auth = transport.ntlm_auth();
     let send = |port: u16| {
@@ -4570,18 +4617,21 @@ async fn ntlm_handshake_fails_closed_when_the_client_saw_two_certificates() {
         async move {
             tokio::time::timeout(
                 Duration::from_secs(20),
-                auth.send_with_binding(&conn.http, conn.cert.as_ref(), &url, "<soap/>"),
+                auth.send_with_binding(&conn.http, conn.cert.as_ref(), None, &url, "<soap/>"),
             )
             .await
             .expect("did not finish in 20 s")
         }
     };
-    assert_eq!(send(port_a).await.unwrap(), "<ok/>");
+    let (reply, closing) = send(port_a).await.unwrap();
+    assert_eq!(reply.into_result().unwrap(), "<ok/>");
+    assert!(!closing);
+    assert!(conn.cert.as_ref().unwrap().pinned().is_some());
     let second = send(port_b).await;
     assert!(
         matches!(
             &second,
-            Err(WinrmError::Authentication(m)) if m.contains("several server certificates")
+            Err(WinrmError::Authentication(m)) if m.contains("pinned certificate check")
         ),
         "got: {second:?}"
     );
@@ -4617,16 +4667,16 @@ async fn ntlm_cbt_prefers_the_response_tls_details_over_a_stale_record() {
         .to_vec();
     let stale = crate::tls::CertHandle::with(crate::tls::Captured::One(other));
     let url = format!("https://127.0.0.1:{port}/wsman");
-    let reply = tokio::time::timeout(
+    let (reply, _) = tokio::time::timeout(
         Duration::from_secs(20),
         transport
             .ntlm_auth()
-            .send_with_binding(&http, Some(&stale), &url, "<soap/>"),
+            .send_with_binding(&http, Some(&stale), None, &url, "<soap/>"),
     )
     .await
     .expect("did not finish in 20 s")
     .unwrap();
-    assert_eq!(reply, "<ok/>");
+    assert_eq!(reply.into_result().unwrap(), "<ok/>");
     let seen = seen.lock().unwrap().clone();
     assert_eq!(type3_channel_bindings(&seen[0]), Some(cbt_of(EC_CERT_PEM)));
 }
@@ -6233,7 +6283,9 @@ async fn check_pinned_certificate_wants_the_pinned_certificate_and_no_other() {
             matches!(
                 &err,
                 WinrmError::Authentication(m)
-                    if m.starts_with("Kerberos over TLS: the answer did not come over a connection")
+                    if m.starts_with(
+                        "TLS channel binding: the answer did not come over a connection",
+                    )
             ),
             "{shown}: {err:?}"
         );
@@ -7127,4 +7179,464 @@ async fn kerberos_probe_reports_a_wrong_pin_as_such() {
         other => panic!("expected Authentication, got {other:?}"),
     }
     assert_eq!(read.load(Ordering::SeqCst), 0);
+}
+
+#[derive(Clone, Copy)]
+enum NtlmTlsFault {
+    CloseHeaderOnType2,
+    DropTcpAfterType2,
+    TruncatedType2Body,
+    CloseHeaderOnType3,
+    SoapFaultOnType3 { closing: bool },
+}
+
+type RecordedType3 = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+/// An HTTPS NTLM server that injects `fault` during the handshake while
+/// counting accepted TCP connections and recording any Type 3 messages.
+fn spawn_faulty_ntlm_tls_server(fault: NtlmTlsFault) -> (u16, Arc<AtomicUsize>, RecordedType3) {
+    use base64::Engine as _;
+    use std::io::{Read, Write};
+
+    let config = crate::test_pki::server_config(
+        crate::test_pki::EC_CERT_PEM,
+        crate::test_pki::EC_KEY_PKCS8_PEM,
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let (port, accepts) = spawn_counting_listener(move |tcp| {
+        let Ok(conn) = rustls::ServerConnection::new(Arc::clone(&config)) else {
+            return;
+        };
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        loop {
+            let Ok((head, mut body)) = read_http_head(&mut tls) else {
+                return;
+            };
+            let header = |name: &str| {
+                head.lines().find_map(|l| {
+                    let (n, v) = l.split_once(':')?;
+                    n.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                })
+            };
+            let length: usize = header("content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let mut chunk = [0u8; 4096];
+            while body.len() < length {
+                let Ok(n) = tls.read(&mut chunk) else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            let msg = header("authorization")
+                .and_then(|v| v.strip_prefix("Negotiate ").map(str::to_string))
+                .and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok())
+                .unwrap_or_default();
+            match msg.get(8..12) {
+                Some([1, 0, 0, 0]) => {
+                    let challenge = crate::test_ntlm_server::challenge_header();
+                    let (reply, close_now) = match fault {
+                        NtlmTlsFault::CloseHeaderOnType2 => (
+                            format!(
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\n\
+                                 Connection: close\r\nContent-Length: 0\r\n\r\n"
+                            ),
+                            true,
+                        ),
+                        NtlmTlsFault::DropTcpAfterType2 => (
+                            format!(
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\n\
+                                 Content-Length: 0\r\n\r\n"
+                            ),
+                            true,
+                        ),
+                        NtlmTlsFault::TruncatedType2Body => (
+                            format!(
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\n\
+                                 Content-Length: 100\r\n\r\nshort"
+                            ),
+                            true,
+                        ),
+                        NtlmTlsFault::CloseHeaderOnType3
+                        | NtlmTlsFault::SoapFaultOnType3 { .. } => (
+                            format!(
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\n\
+                                 Content-Length: 0\r\n\r\n"
+                            ),
+                            false,
+                        ),
+                    };
+                    if tls.write_all(reply.as_bytes()).is_err() || tls.flush().is_err() {
+                        return;
+                    }
+                    if close_now {
+                        tls.conn.send_close_notify();
+                        let _ = tls.flush();
+                        let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+                        return;
+                    }
+                }
+                Some([3, 0, 0, 0]) => {
+                    recorded.lock().unwrap().push(msg);
+                    let (reply, close_now) = if let NtlmTlsFault::SoapFaultOnType3 { closing } =
+                        fault
+                    {
+                        let body = crate::auth::TIMED_OUT_FAULT;
+                        let conn_hdr = if closing { "Connection: close\r\n" } else { "" };
+                        (
+                            format!(
+                                "HTTP/1.1 500 Internal Server Error\r\n\
+                                     Content-Type: application/soap+xml;charset=UTF-8\r\n\
+                                     {conn_hdr}Content-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            ),
+                            closing,
+                        )
+                    } else {
+                        (
+                                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\n<ok/>"
+                                    .to_string(),
+                                true,
+                            )
+                    };
+                    if tls.write_all(reply.as_bytes()).is_err() || tls.flush().is_err() {
+                        return;
+                    }
+                    if close_now {
+                        tls.conn.send_close_notify();
+                        let _ = tls.flush();
+                        let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+                        return;
+                    }
+                }
+                _ => {
+                    let _ = tls.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                    let _ = tls.flush();
+                    return;
+                }
+            }
+        }
+    });
+    (port, accepts, seen)
+}
+
+/// `Connection: close` on a Type 2 challenge fails closed with
+/// `WinrmError::Connection` before sending Type 3 or opening a second
+/// connection, on both `Route::NtlmOverTls` and `Route::Sealed`.
+#[tokio::test]
+async fn ntlm_type2_connection_close_fails_closed_before_type3() {
+    for encryption in [EncryptionMode::Never, EncryptionMode::Always] {
+        let (port, accepts, seen) = spawn_faulty_ntlm_tls_server(NtlmTlsFault::CloseHeaderOnType2);
+        let config = WinrmConfig {
+            auth_method: AuthMethod::Ntlm,
+            use_tls: true,
+            accept_invalid_certs: true,
+            encryption: encryption.clone(),
+            port: Some(port),
+            max_retries: 2,
+            connect_timeout_secs: 1,
+            operation_timeout_secs: 5,
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(config, WinrmCredentials::new(USER, PASS, "")).unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            transport.send_soap_with_retry("127.0.0.1", "<soap/>".into()),
+        )
+        .await
+        .expect("did not finish in 10 s")
+        .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Connection(m) if m.contains("Connection: close")),
+            "{encryption:?}: {err:?}"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "{encryption:?}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{encryption:?}: no Type 3 may be sent"
+        );
+    }
+}
+
+/// A silent TCP drop after Type 2 fails closed with `WinrmError::Connection`
+/// because `ConnGate` is locked before Type 3: `reqwest`/`hyper` never opens
+/// a second TCP+TLS connection to transmit Type 3 or the SOAP body.
+#[tokio::test]
+async fn ntlm_tcp_drop_after_type2_fails_closed_never_opens_second_connection() {
+    for encryption in [EncryptionMode::Never, EncryptionMode::Always] {
+        let (port, accepts, seen) = spawn_faulty_ntlm_tls_server(NtlmTlsFault::DropTcpAfterType2);
+        let config = WinrmConfig {
+            auth_method: AuthMethod::Ntlm,
+            use_tls: true,
+            accept_invalid_certs: true,
+            encryption: encryption.clone(),
+            port: Some(port),
+            max_retries: 2,
+            connect_timeout_secs: 1,
+            operation_timeout_secs: 5,
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(config, WinrmCredentials::new(USER, PASS, "")).unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            transport.send_soap_with_retry("127.0.0.1", "<soap/>".into()),
+        )
+        .await
+        .expect("did not finish in 10 s")
+        .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Connection(_)),
+            "{encryption:?}: {err:?}"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "{encryption:?}: a second TCP connection was opened"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{encryption:?}: no Type 3 may reach a second connection"
+        );
+    }
+}
+
+/// If draining the Type 2 response body fails, `negotiate` fails closed with
+/// `WinrmError::Connection` instead of continuing to Type 3.
+#[tokio::test]
+async fn ntlm_type2_body_drain_error_fails_closed_before_type3() {
+    let (port, accepts, seen) = spawn_faulty_ntlm_tls_server(NtlmTlsFault::TruncatedType2Body);
+    let config = WinrmConfig {
+        auth_method: AuthMethod::Ntlm,
+        use_tls: true,
+        accept_invalid_certs: true,
+        encryption: EncryptionMode::Never,
+        port: Some(port),
+        max_retries: 2,
+        connect_timeout_secs: 1,
+        operation_timeout_secs: 5,
+        ..Default::default()
+    };
+    let transport = HttpTransport::new(config, WinrmCredentials::new(USER, PASS, "")).unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        transport.send_soap_with_retry("127.0.0.1", "<soap/>".into()),
+    )
+    .await
+    .expect("did not finish in 10 s")
+    .unwrap_err();
+    assert!(
+        matches!(&err, WinrmError::Connection(m) if m.contains("drain Type 2")),
+        "{err:?}"
+    );
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// On `Route::NtlmOverTls`, a Type 3 response announcing `Connection: close`
+/// drops the `AuthConn` instead of returning a closing connection to
+/// `conn_pool`, so the next request opens a fresh connection cleanly.
+#[tokio::test]
+async fn ntlm_over_tls_closing_type3_response_is_not_pooled() {
+    let (port, accepts, seen) = spawn_faulty_ntlm_tls_server(NtlmTlsFault::CloseHeaderOnType3);
+    let config = WinrmConfig {
+        auth_method: AuthMethod::Ntlm,
+        use_tls: true,
+        accept_invalid_certs: true,
+        encryption: EncryptionMode::Never,
+        port: Some(port),
+        max_retries: 0,
+        connect_timeout_secs: 1,
+        operation_timeout_secs: 5,
+        ..Default::default()
+    };
+    let transport = HttpTransport::new(config, WinrmCredentials::new(USER, PASS, "")).unwrap();
+    for body in ["<one/>", "<two/>"] {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            transport.send_soap_with_retry("127.0.0.1", body.into()),
+        )
+        .await
+        .expect("did not finish in 10 s")
+        .unwrap();
+        assert_eq!(reply, "<ok/>");
+        assert_eq!(
+            transport.idle_count("127.0.0.1"),
+            0,
+            "closing AuthConn must not be pooled"
+        );
+    }
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+/// On `Route::NtlmOverTls`, a Type 3 HTTP 500 SOAP fault keeps the `AuthConn`
+/// pooled when keep-alive, and drops it (never pooling) when the fault
+/// announces `Connection: close`.
+#[tokio::test]
+async fn ntlm_over_tls_closing_soap_fault_is_not_pooled() {
+    for closing in [true, false] {
+        let (port, accepts, seen) =
+            spawn_faulty_ntlm_tls_server(NtlmTlsFault::SoapFaultOnType3 { closing });
+        let config = WinrmConfig {
+            auth_method: AuthMethod::Ntlm,
+            use_tls: true,
+            accept_invalid_certs: true,
+            encryption: EncryptionMode::Never,
+            port: Some(port),
+            max_retries: 0,
+            connect_timeout_secs: 1,
+            operation_timeout_secs: 5,
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(config, WinrmCredentials::new(USER, PASS, "")).unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            transport.send_soap_with_retry("127.0.0.1", "<one/>".into()),
+        )
+        .await
+        .expect("did not finish in 10 s")
+        .unwrap_err();
+        assert!(
+            matches!(err, WinrmError::Soap(_)),
+            "closing={closing}: {err:?}"
+        );
+        let expected_idle = usize::from(!closing);
+        assert_eq!(
+            transport.idle_count("127.0.0.1"),
+            expected_idle,
+            "closing={closing}"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "closing={closing}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "closing={closing}");
+    }
+}
+
+/// On `Route::NtlmOverTls`, a pooled `AuthConn` (whose `ConnGate` is locked)
+/// that the server silently closes while idle is dropped and replaced with a
+/// fresh connection once during Type 1, before any SOAP body is sent.
+#[tokio::test]
+async fn ntlm_over_tls_reused_idle_connection_closed_by_server_retries_once() {
+    use crate::test_pki::{EC_CERT_PEM, EC_KEY_PKCS8_PEM};
+
+    let (tls_port, seen) = spawn_ntlm_tls_server(EC_CERT_PEM, EC_KEY_PKCS8_PEM);
+    let (relay, accepts) = spawn_closing_relay(tls_port, Duration::from_millis(300));
+    let config = WinrmConfig {
+        auth_method: AuthMethod::Ntlm,
+        use_tls: true,
+        accept_invalid_certs: true,
+        encryption: EncryptionMode::Never,
+        port: Some(relay),
+        max_retries: 0,
+        connect_timeout_secs: 1,
+        operation_timeout_secs: 5,
+        ..Default::default()
+    };
+    let transport = HttpTransport::new(config, WinrmCredentials::new(USER, PASS, "")).unwrap();
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        transport.send_soap_with_retry("127.0.0.1", "<one/>".into()),
+    )
+    .await
+    .expect("first request did not finish in 10 s")
+    .unwrap();
+    assert_eq!(first, "<ok/>");
+    assert_eq!(transport.idle_count("127.0.0.1"), 1);
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // Let the relay close the idle TCP connection while `AuthConn` is pooled.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
+    let second = tokio::time::timeout(
+        Duration::from_secs(10),
+        transport.send_soap_with_retry("127.0.0.1", "<two/>".into()),
+    )
+    .await
+    .expect("second request did not finish in 10 s")
+    .unwrap();
+    assert_eq!(second, "<ok/>");
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+/// Without the `credssp` feature, `AuthMethod::CredSsp` returns
+/// `WinrmError::Config` before acquiring a connection slot or consulting
+/// `before_send`.
+#[cfg(not(feature = "credssp"))]
+#[tokio::test(start_paused = true)]
+async fn credssp_without_feature_fails_before_conn_slot_and_before_send() {
+    let mut transport = HttpTransport::new(
+        tls_config(AuthMethod::CredSsp, 5986),
+        WinrmCredentials::new(USER, PASS, ""),
+    )
+    .unwrap();
+    let (hook, calls) = counting_hook(usize::MAX);
+    transport.set_before_send(hook);
+    let _held = transport
+        .host_slots("127.0.0.1")
+        .0
+        .try_acquire_many_owned(32)
+        .unwrap();
+    let err = transport
+        .send_soap_with_retry("127.0.0.1", "<a/>".into())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, WinrmError::Config(m) if m.contains("`credssp` cargo feature")),
+        "{err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// A host sharing the server name of an `https://` proxy (when a pin or
+/// `danger_accept_invalid_proxy_certs` is set) is refused before acquiring a
+/// connection slot or consulting `before_send`.
+#[tokio::test(start_paused = true)]
+async fn shared_proxy_name_host_fails_before_conn_slot_and_before_send() {
+    use crate::test_pki::EC_CERT_PEM;
+    let cases = [
+        (
+            TlsOptions {
+                pins: vec![sha256_hex(EC_CERT_PEM)],
+                ..Default::default()
+            },
+            "pin_server_certificate_sha256: host localhost has the name of an https:// \
+             proxy; the pin cannot be applied to it, refusing",
+        ),
+        (
+            TlsOptions {
+                accept_invalid_proxy_certs: true,
+                ..Default::default()
+            },
+            "danger_accept_invalid_proxy_certs: host localhost has the name of an https:// \
+             proxy; it would not be verified, refusing",
+        ),
+    ];
+    for (tls_opts, expected_msg) in cases {
+        let config = WinrmConfig {
+            proxy: Some(SecretString::from("https://LOCALHOST:3128")),
+            ..tls_config(AuthMethod::Ntlm, 5986)
+        };
+        let mut transport = transport_with(config, &tls_opts).unwrap();
+        assert!(transport.route().needs_conn_slot());
+        let (hook, calls) = counting_hook(usize::MAX);
+        transport.set_before_send(hook);
+        let _held = transport
+            .host_slots("localhost")
+            .0
+            .try_acquire_many_owned(32)
+            .unwrap();
+        let err = transport
+            .send_soap_with_retry("localhost", "<a/>".into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Config(m) if m == expected_msg),
+            "{err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
 }

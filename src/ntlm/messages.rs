@@ -380,6 +380,7 @@ pub(crate) fn create_authenticate_message_internal(
         mic_input,
         target_name,
         workstation,
+        allow_credssp_debug_hooks: false,
     })
 }
 
@@ -390,8 +391,7 @@ struct AuthenticateInput<'a> {
     password: &'a str,
     /// The domain of the `NTOWFv2` hash.
     domain: &'a str,
-    /// The domain written in the `DomainName` field; `domain` when `None`
-    /// (CredSSP writes an empty one).
+    /// The domain written in the `DomainName` field; `domain` when `None`.
     display_domain: Option<&'a str>,
     /// The `NegotiateFlags` of the message, to which the builder adds
     /// `NEGOTIATE_KEY_EXCH`. With `NEGOTIATE_VERSION` the header carries a
@@ -404,20 +404,28 @@ struct AuthenticateInput<'a> {
     target_name: Option<&'a str>,
     /// The `Workstation` field (UTF-16LE), written only with a MIC.
     workstation: &'a [u8],
+    /// Whether the CredSSP-only debug hooks (`CREDSSP_FIXED_CC`,
+    /// `CREDSSP_FIXED_RSK`, `CREDSSP_DEBUG`) may fire. `true` only for
+    /// `create_authenticate_message_credssp`.
+    allow_credssp_debug_hooks: bool,
 }
 
 /// The 8-byte client challenge, from the CSPRNG.
 ///
-/// `CREDSSP_FIXED_CC` pins it for deterministic tests. It is honoured only
-/// in debug builds with the internal `__internal` feature.
-fn client_challenge() -> [u8; 8] {
-    #[cfg(all(debug_assertions, feature = "__internal"))]
-    if let Some(fixed) = std::env::var("CREDSSP_FIXED_CC")
-        .ok()
-        .and_then(|s| super::crypto::parse_fixed_hex::<8>(&s))
+/// `CREDSSP_FIXED_CC` pins it for deterministic CredSSP tests. It is honoured
+/// only for CredSSP handshakes in debug builds with the `credssp` and internal
+/// `__internal` features.
+fn client_challenge(allow_credssp_debug_hooks: bool) -> [u8; 8] {
+    #[cfg(all(debug_assertions, feature = "credssp", feature = "__internal"))]
+    if allow_credssp_debug_hooks
+        && let Some(fixed) = std::env::var("CREDSSP_FIXED_CC")
+            .ok()
+            .and_then(|s| super::crypto::parse_fixed_hex::<8>(&s))
     {
         return fixed;
     }
+    #[cfg(not(all(debug_assertions, feature = "credssp", feature = "__internal")))]
+    let _ = allow_credssp_debug_hooks;
     rand::random()
 }
 
@@ -425,19 +433,28 @@ fn client_challenge() -> [u8; 8] {
 /// that carries it: the key encrypted with RC4 under `key_exchange_key`
 /// (`NEGOTIATE_KEY_EXCH`).
 ///
-/// `CREDSSP_FIXED_RSK` pins the key for deterministic tests. It is honoured
-/// only in debug builds with the internal `__internal` feature; every other
-/// build reads the key from the operating system, not from the thread-local
+/// `CREDSSP_FIXED_RSK` pins the key for deterministic CredSSP tests. It is
+/// honoured only for CredSSP handshakes in debug builds with the `credssp` and
+/// internal `__internal` features; every other build and every non-CredSSP
+/// handshake reads the key from the operating system, not from the thread-local
 /// generator (see `random_session_key`).
 fn exchanged_session_key(
     key_exchange_key: &[u8; 16],
+    allow_credssp_debug_hooks: bool,
 ) -> Result<(Zeroizing<[u8; 16]>, Vec<u8>), NtlmError> {
-    #[cfg(all(debug_assertions, feature = "__internal"))]
-    let fixed = std::env::var("CREDSSP_FIXED_RSK")
-        .ok()
-        .and_then(|s| super::crypto::parse_fixed_hex::<16>(&s));
-    #[cfg(not(all(debug_assertions, feature = "__internal")))]
-    let fixed: Option<[u8; 16]> = None;
+    #[cfg(all(debug_assertions, feature = "credssp", feature = "__internal"))]
+    let fixed = if allow_credssp_debug_hooks {
+        std::env::var("CREDSSP_FIXED_RSK")
+            .ok()
+            .and_then(|s| super::crypto::parse_fixed_hex::<16>(&s))
+    } else {
+        None
+    };
+    #[cfg(not(all(debug_assertions, feature = "credssp", feature = "__internal")))]
+    let fixed: Option<[u8; 16]> = {
+        let _ = allow_credssp_debug_hooks;
+        None
+    };
     let key = match fixed {
         Some(key) => Zeroizing::new(key),
         None => random_session_key()?,
@@ -562,7 +579,7 @@ fn create_authenticate_message_full(
     let nt_hash = compute_nt_hash(input.password);
     let ntlmv2_hash = compute_ntlmv2_hash(&nt_hash, input.username, input.domain);
 
-    let client_challenge = client_challenge();
+    let client_challenge = client_challenge(input.allow_credssp_debug_hooks);
     let timestamp = challenge.timestamp.unwrap_or_else(current_windows_filetime);
 
     let target_info = authenticate_target_info(
@@ -585,7 +602,7 @@ fn create_authenticate_message_full(
     // KeyExchangeKey, which the flags announce.
     let flags = input.flags | NEGOTIATE_KEY_EXCH;
     let (exported_session_key, encrypted_random_session_key) =
-        exchanged_session_key(&session_base_key)?;
+        exchanged_session_key(&session_base_key, input.allow_credssp_debug_hooks)?;
 
     // NT response = NTProofStr + blob
     let nt_response = [nt_proof_str.as_slice(), &blob].concat();
@@ -625,10 +642,10 @@ fn create_authenticate_message_full(
         msg[mic_pos..mic_pos + 16].copy_from_slice(&mic);
 
         // CREDSSP_DEBUG dumps every secret in the handshake to stderr. It is
-        // compiled in only for debug builds with the internal `__internal`
-        // feature.
-        #[cfg(all(debug_assertions, feature = "__internal"))]
-        if std::env::var("CREDSSP_DEBUG").is_ok() {
+        // compiled in only for debug builds with the `credssp` and internal
+        // `__internal` features, and only fires for CredSSP handshakes.
+        #[cfg(all(debug_assertions, feature = "credssp", feature = "__internal"))]
+        if input.allow_credssp_debug_hooks && std::env::var("CREDSSP_DEBUG").is_ok() {
             eprintln!("[CREDSSP_DEBUG] type1 ({}B): {}", type1.len(), hex(type1));
             eprintln!("[CREDSSP_DEBUG] type2 ({}B): {}", type2.len(), hex(type2));
             eprintln!("[CREDSSP_DEBUG] type3 ({}B): {}", msg.len(), hex(&msg));
@@ -749,8 +766,9 @@ pub(crate) fn create_authenticate_message_credssp(
         username,
         password,
         domain,
-        // An empty domain in the field, as for a local account.
-        display_domain: Some(""),
+        // Match `domain`: empty for local accounts, actual domain for AD
+        // domain accounts (matching `NTOWFv2` and `TSCredentials`).
+        display_domain: None,
         // The builder adds KEY_EXCH.
         flags: (challenge.negotiate_flags & !TYPE3_NEVER_ECHO)
             | NEGOTIATE_SEAL
@@ -760,6 +778,7 @@ pub(crate) fn create_authenticate_message_credssp(
         mic_input: Some((type1_bytes, type2_bytes)),
         target_name: Some(spn),
         workstation: workstation(),
+        allow_credssp_debug_hooks: true,
     })
 }
 

@@ -86,9 +86,9 @@ mod tunnel;
 pub(crate) mod test_server;
 
 pub(crate) use connection::CredSspConnOptions;
-// The fuzz surface (`src/__fuzz.rs`) reads responses and tokens.
+// The fuzz surface (`src/__fuzz.rs`) reads responses, tokens and certificates.
 #[cfg(feature = "__internal")]
-pub(crate) use handshake::extract_credssp_token_str;
+pub(crate) use handshake::{extract_credssp_token_str, subject_public_key};
 #[cfg(feature = "__internal")]
 pub(crate) use response::{MAX_RESPONSE_HEAD_BYTES, ResponseReader};
 pub(crate) use tls::CredSspTls;

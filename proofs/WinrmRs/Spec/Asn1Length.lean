@@ -25,14 +25,15 @@ def derLength (n : Nat) : List Nat :=
 def beValueFrom (acc : Nat) (bytes : List Nat) : Nat :=
   bytes.foldl (fun a b => a * 256 + b) acc
 
-/-- What reading a length field gives, on byte values: the length and the
+/-- What reading a DER length field gives, on byte values: the length and the
     bytes after the field, or nothing when the field is refused.
 
     A field is one byte below 128, or a first byte announcing one to three
-    more. So a length that is read is below 2^24, whatever the input: the
-    form on five bytes, which `derLength` writes from 2^24 up, is refused.
-    The encoding is not required to be the shortest one: `0x81 0x05` is read
-    as 5, which DER forbids and BER allows. -/
+    more whose encoding is minimal for DER (ITU-T X.690 §10.1): no leading
+    zero byte and a decoded length of at least 128. So a length that is read
+    is below 2^24, whatever the input: the form on five bytes, which
+    `derLength` writes from 2^24 up, is refused, as are non-minimal encodings
+    such as `0x81 0x05` or `0x82 0x00 0x80`. -/
 def decodeLength : List Nat → Option (Nat × List Nat)
   | [] => none
   | first :: rest =>
@@ -40,7 +41,12 @@ def decodeLength : List Nat → Option (Nat × List Nat)
     else
       let k := first % 0x80
       if 1 ≤ k ∧ k ≤ 3 ∧ k ≤ rest.length then
-        some (beValueFrom 0 (rest.take k), rest.drop k)
+        match rest.take k with
+        | [] => none
+        | b0 :: _ =>
+          let n := beValueFrom 0 (rest.take k)
+          if b0 = 0 ∨ n < 0x80 then none
+          else some (n, rest.drop k)
       else none
 
 example : derLength 5 = [0x05] := by decide
@@ -48,8 +54,12 @@ example : derLength 300 = [0x82, 0x01, 0x2C] := by decide
 example : derLength 0x1000000 = [0x84, 0x01, 0x00, 0x00, 0x00] := by decide
 
 example : decodeLength [0x82, 0x01, 0x2C, 0xAA] = some (300, [0xAA]) := by decide
--- Not the shortest encoding of 5, and read all the same.
-example : decodeLength [0x81, 0x05] = some (5, []) := by decide
+-- Non-minimal encodings are refused (DER, ITU-T X.690 §10.1).
+example : decodeLength [0x81, 0x05] = none := by decide
+example : decodeLength [0x81, 0x7F] = none := by decide
+example : decodeLength [0x81, 0x80] = some (128, []) := by decide
+example : decodeLength [0x82, 0x00, 0x80] = none := by decide
+example : decodeLength [0x83, 0x00, 0x01, 0x00] = none := by decide
 -- The form on five bytes.
 example : decodeLength [0x84, 0x01, 0x00, 0x00, 0x00] = none := by decide
 -- The indefinite form of BER.

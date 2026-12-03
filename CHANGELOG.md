@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-03
+
+Protocol, security, and API ergonomics hardening on top of 3.0.0, with no
+breaking API changes: SOAP `OptionSet` placement in `<s:Header>`, custom WQL
+namespace preservation on `Pull`, CredSSP Active Directory domain auth, strict
+ASN.1 DER and RFC 9110 `WWW-Authenticate` parsing, NTLM-over-TLS certificate
+pinning and `ConnGate` continuity, relaxed `WinrmClientBuilder` typestate,
+and timeout/cancel variants for file transfers.
+
 ### Added
 
 - `WinrmClient::upload_file_with_timeout`, `WinrmClient::upload_file_with_cancel`,
@@ -2483,7 +2492,8 @@ published to crates.io, where 1.0.0 is the first release.
 - Raw command execution (`cmd.exe` or any executable)
 - Full shell lifecycle: create, execute, receive, signal, delete
 
-[Unreleased]: https://github.com/muchiny/winrm-rs/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/muchiny/winrm-rs/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/muchiny/winrm-rs/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/muchiny/winrm-rs/compare/v2.1.0...v3.0.0
 [2.1.0]: https://github.com/muchiny/winrm-rs/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/muchiny/winrm-rs/compare/v2.0.0...v2.0.1

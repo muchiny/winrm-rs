@@ -12,8 +12,8 @@ does moving from 1.x to 2.0: see *Upgrading from 2.x* and *Upgrading from
 
 | Version              | Supported |
 |----------------------|-----------|
-| 3.0.x (latest patch) | Yes       |
-| < 3.0                | No        |
+| 3.1.x (latest patch) | Yes       |
+| < 3.1                | No        |
 
 ## Reporting a vulnerability
 

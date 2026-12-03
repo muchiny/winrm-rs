@@ -584,7 +584,7 @@ impl std::fmt::Debug for EnvVarNames<'_> {
 /// [`Self::Auto`] now seals Kerberos over HTTP and over HTTPS with
 /// `accept_invalid_certs`, and [`Self::Never`] is the way back if that
 /// fails.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EncryptionMode {
     /// Seal every SOAP body over HTTP (NTLM and Kerberos), and over HTTPS
@@ -679,7 +679,7 @@ pub enum TlsProvider {
 }
 
 /// Authentication method for the WinRM HTTP transport.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AuthMethod {
     /// HTTP Basic authentication. Credentials are sent as a base64-encoded
@@ -857,16 +857,18 @@ pub enum AuthMethod {
 /// The password is stored as a [`SecretString`] — zeroized on drop and
 /// redacted in `Debug` output. Use [`WinrmCredentials::new`] to construct.
 ///
-/// For NTLM, if [`domain`](Self::domain) is empty the client will use the
-/// domain advertised by the server in its Type 2 challenge message.
+/// For NTLM, [`domain`](Self::domain) is used as given in the NTLMv2 hash and
+/// Type 3 message: leave it empty (`""`) for local accounts (the server's
+/// advertised target domain is not substituted, as that changes the hash), or
+/// set it to the NetBIOS domain name for domain accounts.
 #[derive(Clone)]
 pub struct WinrmCredentials {
     /// Windows account name (e.g. `"administrator"`).
     pub username: String,
     /// Password — stored as `SecretString`, zeroized on drop, redacted in Debug.
     pub password: SecretString,
-    /// Optional NetBIOS domain. Leave empty to auto-detect from the NTLM
-    /// challenge.
+    /// Optional NetBIOS domain. Leave empty (`""`) for local accounts; set for
+    /// domain accounts (not auto-detected from the NTLM challenge).
     pub domain: String,
 }
 

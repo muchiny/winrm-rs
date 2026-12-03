@@ -234,3 +234,20 @@ fn debug_redacts_a_one_line_base64_key() {
         assert!(debug.contains(crate::tls::KEY_MATERIAL_NOT_SHOWN));
     }
 }
+
+#[test]
+fn auth_method_and_encryption_mode_are_copy_and_eq() {
+    fn assert_copy_eq<T: Copy + PartialEq + Eq>() {}
+    assert_copy_eq::<AuthMethod>();
+    assert_copy_eq::<EncryptionMode>();
+
+    let method = AuthMethod::Ntlm;
+    let method_copy = method;
+    assert_eq!(method, method_copy);
+    assert_ne!(method, AuthMethod::Basic);
+
+    let mode = EncryptionMode::Auto;
+    let mode_copy = mode;
+    assert_eq!(mode, mode_copy);
+    assert_ne!(mode, EncryptionMode::Never);
+}

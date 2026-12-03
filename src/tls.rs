@@ -37,8 +37,8 @@ use crate::error::WinrmError;
 /// from then on a handshake with `target` that presents any other end-entity
 /// certificate is refused, and so is a handshake for any server name other
 /// than `target` and the HTTPS proxies' (see [`Self::with_proxies`]), so no HTTP
-/// byte goes out on such a connection. Kerberos over TLS pins the
-/// certificate its channel binding was computed for.
+/// byte goes out on such a connection. Kerberos over TLS and NTLM over TLS
+/// pin the certificate their channel binding was computed for.
 #[derive(Debug)]
 pub(crate) struct CertCapturingVerifier {
     inner: Arc<dyn ServerCertVerifier>,
@@ -229,10 +229,6 @@ pub(crate) struct CertHandle {
     captured: Arc<Mutex<Captured>>,
     pinned: Arc<Mutex<Option<Vec<u8>>>>,
     /// The verifier has a target server name, so a pin can take effect.
-    #[cfg_attr(
-        not(any(test, feature = "kerberos")),
-        expect(dead_code, reason = "read by `pin`, which only Kerberos calls")
-    )]
     has_target: bool,
 }
 
@@ -253,10 +249,6 @@ impl CertHandle {
     /// caller pins the certificate of a TLS session it has just had with
     /// that host, so this is [`WinrmError::Internal`]: a state the crate
     /// should not reach, found after a request was sent.
-    #[cfg_attr(
-        not(any(test, feature = "kerberos")),
-        expect(dead_code, reason = "only Kerberos pins a certificate")
-    )]
     pub(crate) fn pin(&self, cert_der: Vec<u8>) -> Result<(), WinrmError> {
         if !self.has_target {
             return Err(WinrmError::Internal(

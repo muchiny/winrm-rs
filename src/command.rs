@@ -44,6 +44,99 @@ pub(crate) const POWERSHELL_EXE: &str =
 /// error instead of a wait.
 pub(crate) const NON_INTERACTIVE_FLAGS: [&str; 2] = ["-NoProfile", "-NonInteractive"];
 
+/// Command-line length budget for `cmd.exe /C` execution inside WinRS:
+/// Windows `cmd.exe`'s 8,191-character maximum minus a 91-character margin for
+/// the `cmd.exe /C ` wrapper and the separators WinRS adds.
+pub(crate) const CMD_LINE_BUDGET: usize = 8100;
+
+/// Conservative byte budget reserved for the SOAP XML wrapper of a WinRM
+/// `Send` envelope around the base64-encoded `<rsp:Stream Name="stdin">`
+/// payload (namespaces, WS-Addressing headers, `SessionId`, `SelectorSet`,
+/// `CommandId`).
+const SEND_ENVELOPE_OVERHEAD: usize = 4_096;
+
+/// Upper bound on raw stdin bytes carried in a single SOAP `Send` request
+/// (64 KiB) so streaming callers keep memory bounded and stay comfortably
+/// below typical server `MaxEnvelopeSize` defaults.
+const MAX_SEND_STDIN_BYTES: usize = 64 * 1024;
+
+/// Minimum raw stdin bytes carried in a single SOAP `Send` request (1 KiB) so
+/// even a very small configured `max_envelope_size` still makes progress.
+const MIN_SEND_STDIN_BYTES: usize = 1_024;
+
+/// Length of a command line built from `command` followed by a space and each
+/// argument in `args`.
+pub(crate) fn command_line_len(command: &str, args: &[&str]) -> usize {
+    args.iter().fold(command.len(), |len, arg| {
+        len.saturating_add(1).saturating_add(arg.len())
+    })
+}
+
+/// Length of standard base64 text for `n` raw bytes.
+pub(crate) fn base64_len(n: usize) -> usize {
+    n.div_ceil(3).saturating_mul(4)
+}
+
+/// Whether running `script` via `POWERSHELL_EXE ... -EncodedCommand <b64>`
+/// fits within [`CMD_LINE_BUDGET`].
+///
+/// Computes the UTF-16LE base64 length without allocating the encoded string,
+/// returning `false` as soon as the budget is exceeded.
+pub(crate) fn encoded_powershell_fits(script: &str, non_interactive: bool) -> bool {
+    let [no_profile, non_interactive_flag] = NON_INTERACTIVE_FLAGS;
+    let overhead = if non_interactive {
+        command_line_len(
+            POWERSHELL_EXE,
+            &[no_profile, non_interactive_flag, "-EncodedCommand", ""],
+        )
+    } else {
+        command_line_len(POWERSHELL_EXE, &["-EncodedCommand", ""])
+    };
+    let Some(avail_b64) = CMD_LINE_BUDGET.checked_sub(overhead) else {
+        return false;
+    };
+    let max_utf16_bytes = (avail_b64 / 4).saturating_mul(3);
+    let mut utf16_bytes = 0usize;
+    for _unit in script.encode_utf16() {
+        utf16_bytes = utf16_bytes.saturating_add(2);
+        if utf16_bytes > max_utf16_bytes {
+            return false;
+        }
+    }
+    base64_len(utf16_bytes) <= avail_b64
+}
+
+/// Raw stdin byte capacity of one SOAP `Send` request for `max_envelope_size`
+/// before applying per-use upper caps.
+pub(crate) fn send_stdin_budget(max_envelope_size: u32) -> usize {
+    let env = usize::try_from(max_envelope_size).unwrap_or(usize::MAX);
+    let avail_b64 = env.saturating_sub(SEND_ENVELOPE_OVERHEAD);
+    (avail_b64 / 4).saturating_mul(3).max(MIN_SEND_STDIN_BYTES)
+}
+
+/// Maximum raw stdin bytes sent in one SOAP `Send` request when streaming a
+/// PowerShell script over stdin.
+pub(crate) fn send_stdin_chunk_size(max_envelope_size: u32) -> usize {
+    send_stdin_budget(max_envelope_size).min(MAX_SEND_STDIN_BYTES)
+}
+
+/// Split `s` at the largest UTF-8 character boundary `<= max_bytes`, advancing
+/// by at least one scalar value when `s` is non-empty so chunking always
+/// terminates.
+pub(crate) fn split_utf8_chunk(s: &str, max_bytes: usize) -> (&str, &str) {
+    if s.len() <= max_bytes {
+        return (s, "");
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    if end == 0 {
+        end = s.chars().next().map_or(0, char::len_utf8);
+    }
+    s.split_at(end)
+}
+
 /// The five characters PowerShell accepts as a single quote.
 pub(crate) const PS_SINGLE_QUOTES: [char; 5] =
     ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];

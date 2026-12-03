@@ -1,7 +1,10 @@
 //! The FIFO tests need the `mkfifo` command; without it they print
 //! "mkfifo not available: test skipped" and pass without testing anything
 //! (`with_fifo_guard` gives `None`).
+use super::local::*;
+use super::scripts::transfer_command_line_len;
 use super::*;
+use crate::command::base64_len;
 
 #[test]
 fn transfer_launch_is_the_full_path_without_profile_or_prompts() {
@@ -18,41 +21,50 @@ fn transfer_launch_is_the_full_path_without_profile_or_prompts() {
 /// The two policies, for the tests that hold under both.
 const POLICIES: [RemotePathPolicy; 2] = [RemotePathPolicy::Any, RemotePathPolicy::LocalDrive];
 
-/// Without the host's check a short path leaves room for the 2000-byte cap.
-/// The check takes room in every command line. The figure is the one the
-/// CHANGELOG and the rustdoc of `upload_file` quote: it changes with them.
 #[test]
-fn chunk_len_of_a_short_path_under_each_policy() {
-    assert_eq!(
-        upload_chunk_len("C:\\dest.bin", RemotePathPolicy::Any).unwrap(),
-        CHUNK_SIZE
-    );
-    assert_eq!(
-        upload_chunk_len("C:\\dest.bin", RemotePathPolicy::LocalDrive).unwrap(),
-        1830
-    );
+fn upload_raw_chunk_size_fits_inside_max_envelope_size() {
+    assert_eq!(upload_raw_chunk_size(153_600), 64 * 1024);
+    assert_eq!(upload_raw_chunk_size(u32::MAX), 64 * 1024);
+    assert_eq!(upload_raw_chunk_size(0), 708);
+    for env in [8_192_u32, 32_768, 65_536, 153_600, 512_000] {
+        let raw = upload_raw_chunk_size(env);
+        let stdin_bytes = base64_len(raw) + 80;
+        let soap_b64 = base64_len(stdin_bytes);
+        assert!(
+            soap_b64 + 4_096 <= env as usize,
+            "env={env} raw={raw} soap_b64={soap_b64}"
+        );
+    }
 }
 
 #[test]
 fn every_valid_path_fits_the_command_line() {
     // The longest escaped paths validate_remote_path admits: 260 ASCII
     // quotes, and 86 U+2019 (3 bytes each), both doubled by the escape.
+    let temp_name = ".winrm-rs-0123456789abcdef0123456789abcdef.tmp";
     for policy in POLICIES {
-        for raw in ["'".repeat(260), "\u{2019}".repeat(86), "a".repeat(260)] {
-            assert!(validate_remote_path(&raw).is_ok());
-            let escaped = escape_ps_single_quoted(&raw);
-            let n = upload_chunk_len(&escaped, policy).unwrap();
-            let fits = |n: usize| {
-                let b64 = "A".repeat(base64_len(n));
-                transfer_command_line_len(&upload_script(&escaped, policy, &b64, false))
-                    <= CMD_LINE_BUDGET
-            };
-            assert!(fits(n), "{n} does not fit for {raw:?} under {policy:?}");
-            assert!(
-                n == CHUNK_SIZE || !fits(n + 1),
-                "{n} is not the largest for {raw:?} under {policy:?}"
-            );
-            assert!(n >= 1000, "{n} is too small to be useful under {policy:?}");
+        for verify in [false, true] {
+            for raw in ["'".repeat(260), "\u{2019}".repeat(86), "a".repeat(260)] {
+                assert!(validate_remote_path(&raw).is_ok());
+                let up = streaming_upload_script(&raw, policy, temp_name, verify);
+                assert!(
+                    transfer_command_line_len(&up) <= CMD_LINE_BUDGET,
+                    "upload len {} > {CMD_LINE_BUDGET} for {raw:?} under {policy:?} sha={verify}",
+                    transfer_command_line_len(&up)
+                );
+                let down = streaming_download_script(&raw, policy, verify);
+                assert!(
+                    transfer_command_line_len(&down) <= CMD_LINE_BUDGET,
+                    "download len {} > {CMD_LINE_BUDGET} for {raw:?} under {policy:?} sha={verify}",
+                    transfer_command_line_len(&down)
+                );
+                let rm = cleanup_temp_script(&raw, policy, temp_name);
+                assert!(
+                    transfer_command_line_len(&rm) <= CMD_LINE_BUDGET,
+                    "cleanup len {} > {CMD_LINE_BUDGET}",
+                    transfer_command_line_len(&rm)
+                );
+            }
         }
     }
 }
@@ -69,24 +81,6 @@ fn transfer_command_line_len_counts_the_full_launch() {
     );
 }
 
-#[test]
-fn a_path_beyond_any_budget_is_refused() {
-    for policy in POLICIES {
-        let err = upload_chunk_len(&"a".repeat(CMD_LINE_BUDGET), policy).unwrap_err();
-        assert!(
-            matches!(&err, WinrmError::Transfer(TransferError::RemotePath(m)) if m == "remote path too long for a transfer command line"),
-            "{err:?}"
-        );
-    }
-}
-
-#[test]
-fn chunks_to_send_of_an_empty_file_is_one_empty_chunk() {
-    assert_eq!(chunks_to_send(b"", 2000), vec![&b""[..]]);
-    assert_eq!(chunks_to_send(&[7u8; 4001], 2000).len(), 3);
-    assert_eq!(chunks_to_send(&[7u8; 4000], 2000).len(), 2);
-}
-
 /// How every transfer script starts under `Any`, for the escaped path
 /// `C:\a''b`: it stops at its first error and names the path `$p`.
 const UNCHECKED_HEAD: &str = r"$ErrorActionPreference = 'Stop'; $p = 'C:\a''b'; ";
@@ -100,42 +94,42 @@ const CHECK_HEAD: &str = r"$ErrorActionPreference = 'Stop'; $p = 'C:\a''b'; $t =
 /// What stands after it: the refusal, in the other branch.
 const CHECK_TAIL: &str = r#" } else { [Console]::Error.WriteLine("RemotePathPolicy::LocalDrive refuses '$p' (drive type '$t')"); exit 1 }"#;
 
-#[test]
-fn upload_script_keeps_both_chunk_forms() {
-    let any = RemotePathPolicy::Any;
-    assert_eq!(
-        upload_script("C:\\a''b", any, "QUJD", true),
-        format!(
-            "{UNCHECKED_HEAD}[IO.File]::WriteAllBytes($p, [Convert]::FromBase64String('QUJD'))"
-        )
-    );
-    assert_eq!(
-        upload_script("C:\\a''b", any, "QUJD", false),
-        format!(
-            "{UNCHECKED_HEAD}$bytes = [Convert]::FromBase64String('QUJD'); \
-             $f = [IO.File]::Open($p, 'Append'); $f.Write($bytes, 0, $bytes.Length); $f.Close()"
-        )
-    );
-}
-
 /// The order the host's check depends on: nothing is asked of the drive
 /// before its type is known. Resolving a name that holds a `~` looks it up
 /// on the drive, which on a share is a request to the file server.
 #[test]
 fn the_host_reads_the_drive_type_before_it_resolves_the_path() {
-    let script = download_script("C:\\a", RemotePathPolicy::LocalDrive);
-    let at = |part: &str| {
-        script
-            .find(part)
-            .unwrap_or_else(|| panic!("{part}: {script}"))
-    };
-    let type_read = at("[IO.DriveInfo]");
-    let local_only = at("if ($l) {");
-    let resolved = at("[IO.Path]::GetFullPath");
-    let action = at("[IO.File]::");
-    assert!(type_read < local_only, "{script}");
-    assert!(local_only < resolved, "{script}");
-    assert!(resolved < action, "{script}");
+    let scripts = [
+        streaming_download_script("C:\\a", RemotePathPolicy::LocalDrive, false),
+        streaming_download_script("C:\\a", RemotePathPolicy::LocalDrive, true),
+        streaming_upload_script(
+            "C:\\a",
+            RemotePathPolicy::LocalDrive,
+            ".winrm-rs-t.tmp",
+            false,
+        ),
+        streaming_upload_script(
+            "C:\\a",
+            RemotePathPolicy::LocalDrive,
+            ".winrm-rs-t.tmp",
+            true,
+        ),
+        cleanup_temp_script("C:\\a", RemotePathPolicy::LocalDrive, ".winrm-rs-t.tmp"),
+    ];
+    for script in scripts {
+        let at = |part: &str| {
+            script
+                .find(part)
+                .unwrap_or_else(|| panic!("{part}: {script}"))
+        };
+        let type_read = at("[IO.DriveInfo]");
+        let local_only = at("if ($l) {");
+        let resolved = at("[IO.Path]::GetFullPath");
+        let action = at("[IO.File]::");
+        assert!(type_read < local_only, "{script}");
+        assert!(local_only < resolved, "{script}");
+        assert!(resolved < action, "{script}");
+    }
 }
 
 /// Under `LocalDrive` a script is the one of `Any` with the host's check
@@ -145,18 +139,27 @@ fn the_host_reads_the_drive_type_before_it_resolves_the_path() {
 #[test]
 fn local_drive_scripts_run_their_action_inside_the_host_check() {
     let (any, local) = (RemotePathPolicy::Any, RemotePathPolicy::LocalDrive);
+    let tmp = ".winrm-rs-tmp.tmp";
     let pairs = [
         (
-            upload_script("C:\\a''b", local, "QUJD", true),
-            upload_script("C:\\a''b", any, "QUJD", true),
+            streaming_upload_script("C:\\a'b", local, tmp, false),
+            streaming_upload_script("C:\\a'b", any, tmp, false),
         ),
         (
-            upload_script("C:\\a''b", local, "QUJD", false),
-            upload_script("C:\\a''b", any, "QUJD", false),
+            streaming_upload_script("C:\\a'b", local, tmp, true),
+            streaming_upload_script("C:\\a'b", any, tmp, true),
         ),
         (
-            download_script("C:\\a'b", local),
-            download_script("C:\\a'b", any),
+            streaming_download_script("C:\\a'b", local, false),
+            streaming_download_script("C:\\a'b", any, false),
+        ),
+        (
+            streaming_download_script("C:\\a'b", local, true),
+            streaming_download_script("C:\\a'b", any, true),
+        ),
+        (
+            cleanup_temp_script("C:\\a'b", local, tmp),
+            cleanup_temp_script("C:\\a'b", any, tmp),
         ),
     ];
     for (checked, unchecked) in pairs {
@@ -465,27 +468,71 @@ fn any_policy_matches_the_base_check() {
 #[test]
 fn download_script_keeps_a_unicode_quote_inside_the_literal() {
     let path = "C:\\temp\\a\u{2019})); x #";
-    assert_eq!(
-        download_script(path, RemotePathPolicy::Any),
-        "$ErrorActionPreference = 'Stop'; $p = 'C:\\temp\\a\u{2019}\u{2019})); x #'; \
-         [Convert]::ToBase64String([IO.File]::ReadAllBytes($p))"
+    let any = streaming_download_script(path, RemotePathPolicy::Any, false);
+    assert!(
+        any.starts_with(
+            "$ErrorActionPreference = 'Stop'; $p = 'C:\\temp\\a\u{2019}\u{2019})); x #'; $fs = $null; try { $fs = [IO.File]::OpenRead($p);"
+        ),
+        "{any}"
     );
     assert!(
-        download_script(path, RemotePathPolicy::LocalDrive).starts_with(
+        streaming_download_script(path, RemotePathPolicy::LocalDrive, false).starts_with(
             "$ErrorActionPreference = 'Stop'; $p = 'C:\\temp\\a\u{2019}\u{2019})); x #'; $t = "
         ),
     );
 }
 
 /// The remote stderr quoted in a failed download holds no control character.
-#[test]
-fn transfer_error_quotes_stderr_without_control_characters() {
-    let output = CommandOutput {
-        stdout: Vec::new(),
-        stderr: b"Cannot find path\r\n\x1b[31mC:\\x\x1b[0m\r\n".to_vec(),
-        exit_code: 1,
+#[tokio::test]
+async fn transfer_error_quotes_stderr_without_control_characters() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SIGNAL,
     };
-    match decode_download(&output) {
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_CREATE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>S1</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_COMMAND))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>C1</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    let raw_stderr = B64.encode(b"Cannot find path\r\n\x1b[31mC:\\x\x1b[0m\r\n");
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_RECEIVE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stderr" CommandId="C1">{raw_stderr}</rsp:Stream>
+                <rsp:CommandState CommandId="C1" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                    <rsp:ExitCode>1</rsp:ExitCode>
+                </rsp:CommandState>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+        )))
+        .mount(&server)
+        .await;
+    for action in [ACTION_SIGNAL, ACTION_DELETE] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(action))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let dir = test_dir("dl-stderr-ctrl");
+    let dest = dir.join("out.bin");
+    let client = transfer_test_client(server.address().port());
+    match client.download_file("127.0.0.1", r"C:\x", &dest).await {
         Err(WinrmError::Transfer(TransferError::Host(msg))) => {
             assert_eq!(
                 msg,
@@ -494,17 +541,62 @@ fn transfer_error_quotes_stderr_without_control_characters() {
         }
         other => panic!("expected a transfer error, got {other:?}"),
     }
+    assert!(!dest.exists());
+    assert_eq!(leftover_temp_files(&dir), 0);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// The remote stderr quoted in a failed download is bounded.
-#[test]
-fn download_failure_quotes_a_bounded_stderr() {
-    let output = CommandOutput {
-        stdout: Vec::new(),
-        stderr: "E".repeat(100_000).into_bytes(),
-        exit_code: 1,
+#[tokio::test]
+async fn download_failure_quotes_a_bounded_stderr() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SIGNAL,
     };
-    match decode_download(&output) {
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_CREATE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>S1</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_COMMAND))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>C1</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    let raw_stderr = B64.encode("E".repeat(100_000).as_bytes());
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_RECEIVE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stderr" CommandId="C1">{raw_stderr}</rsp:Stream>
+                <rsp:CommandState CommandId="C1" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                    <rsp:ExitCode>1</rsp:ExitCode>
+                </rsp:CommandState>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+        )))
+        .mount(&server)
+        .await;
+    for action in [ACTION_SIGNAL, ACTION_DELETE] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(action))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let dir = test_dir("dl-stderr-bound");
+    let dest = dir.join("out.bin");
+    let client = transfer_test_client(server.address().port());
+    match client.download_file("127.0.0.1", r"C:\x", &dest).await {
         Err(WinrmError::Transfer(TransferError::Host(msg))) => {
             assert!(msg.len() < 1_000, "{} bytes", msg.len());
             assert!(msg.starts_with("download failed: EEE"), "{msg}");
@@ -512,6 +604,9 @@ fn download_failure_quotes_a_bounded_stderr() {
         }
         other => panic!("expected a transfer error, got {other:?}"),
     }
+    assert!(!dest.exists());
+    assert_eq!(leftover_temp_files(&dir), 0);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Run `body` with the path of a fresh FIFO, on its own thread, and wait
@@ -1171,15 +1266,15 @@ fn transfer_test_client(port: u16) -> WinrmClient {
     WinrmClient::new(config, crate::config::WinrmCredentials::new("u", "p", "")).unwrap()
 }
 
-/// Mount Create, Command, Receive (with optional delay and stdout), Signal, and
-/// Delete responders on `server`.
+/// Mount Create, Command, Send, Receive (with optional delay and stdout),
+/// Signal, and Delete responders on `server`.
 async fn mount_transfer_mocks(
     server: &wiremock::MockServer,
     stdout_b64: &str,
     receive_delay: Option<Duration>,
 ) {
     use crate::soap::namespaces::{
-        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SIGNAL,
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SEND, ACTION_SIGNAL,
     };
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, ResponseTemplate};
@@ -1223,7 +1318,7 @@ async fn mount_transfer_mocks(
         .mount(server)
         .await;
 
-    for action in [ACTION_SIGNAL, ACTION_DELETE] {
+    for action in [ACTION_SEND, ACTION_SIGNAL, ACTION_DELETE] {
         Mock::given(method("POST"))
             .and(body_string_contains(action))
             .respond_with(
@@ -1567,21 +1662,38 @@ mod on_windows {
     }
 
     /// Run `script` as a transfer launches it: the same executable, with the
-    /// arguments of [`transfer_args`].
-    fn run(script: &str) -> Ran {
+    /// arguments of [`transfer_args`] and optional `stdin_data`.
+    fn run_with_stdin(script: &str, stdin_data: Option<&[u8]>) -> Ran {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
         let root = std::env::var("SystemRoot").expect("SystemRoot is set on Windows");
         let exe = POWERSHELL_EXE.replace("%SystemRoot%", &root);
         let encoded = encode_powershell_command(script);
         #[expect(clippy::disallowed_methods, reason = "test-only subprocess")]
-        let out = std::process::Command::new(exe)
+        let mut child = std::process::Command::new(exe)
             .args(transfer_args(&encoded))
-            .output()
-            .expect("powershell.exe runs");
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("powershell.exe spawns");
+        if let Some(data) = stdin_data {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            let _ = stdin.write_all(data);
+        } else {
+            drop(child.stdin.take());
+        }
+        let out = child.wait_with_output().expect("powershell.exe finishes");
         Ran {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         }
+    }
+
+    fn run(script: &str) -> Ran {
+        run_with_stdin(script, None)
     }
 
     /// A drive letter this machine does not use, from `Z` down.
@@ -1597,21 +1709,57 @@ mod on_windows {
         for policy in POLICIES {
             let file = dir.join(format!("{policy:?}.bin"));
             let path = file.to_str().expect("a UTF-8 temporary path");
-            let escaped = escape_ps_single_quoted(path);
+            let tmp = format!(".winrm-rs-{policy:?}.tmp");
 
-            let first = run(&upload_script(&escaped, policy, &B64.encode(b"abc"), true));
-            assert_eq!(first.code, Some(0), "{policy:?}: {}", first.stderr);
-            let second = run(&upload_script(&escaped, policy, &B64.encode(b"def"), false));
-            assert_eq!(second.code, Some(0), "{policy:?}: {}", second.stderr);
-            assert_eq!(std::fs::read(&file).unwrap(), b"abcdef", "{policy:?}");
-
-            let read = run(&download_script(path, policy));
-            assert_eq!(read.code, Some(0), "{policy:?}: {}", read.stderr);
-            assert_eq!(
-                read.stdout.trim_ascii(),
-                B64.encode(b"abcdef"),
-                "{policy:?}"
+            let stdin = format!("{}\n{}\n:END\n", B64.encode(b"abc"), B64.encode(b"def"));
+            let up = run_with_stdin(
+                &streaming_upload_script(path, policy, &tmp, false),
+                Some(stdin.as_bytes()),
             );
+            assert_eq!(up.code, Some(0), "{policy:?}: {}", up.stderr);
+            assert_eq!(std::fs::read(&file).unwrap(), b"abcdef", "{policy:?}");
+            assert_eq!(leftover_temp_files(&dir), 0);
+
+            // Verified upload overwrite + empty file + mismatch refusal.
+            let expected = hex_lower(&Sha256::digest(b"verified-new"));
+            let sha_stdin = format!("{}\n:SHA256:{expected}\n", B64.encode(b"verified-new"));
+            let up_sha = run_with_stdin(
+                &streaming_upload_script(path, policy, &tmp, true),
+                Some(sha_stdin.as_bytes()),
+            );
+            assert_eq!(up_sha.code, Some(0), "{policy:?}: {}", up_sha.stderr);
+            assert_eq!(
+                parse_upload_sha256(up_sha.stdout.as_bytes()).unwrap(),
+                Some(expected)
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"verified-new", "{policy:?}");
+
+            // Mismatch emits actual :SHA256: and leaves file untouched.
+            let bad_stdin = format!("{}\n:SHA256:{}\n", B64.encode(b"tampered"), "0".repeat(64));
+            let up_bad = run_with_stdin(
+                &streaming_upload_script(path, policy, &tmp, true),
+                Some(bad_stdin.as_bytes()),
+            );
+            assert_ne!(up_bad.code, Some(0), "{policy:?}");
+            assert!(
+                parse_upload_sha256(up_bad.stdout.as_bytes())
+                    .unwrap()
+                    .is_some(),
+                "host must emit actual digest on mismatch: {}",
+                up_bad.stdout
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"verified-new", "{policy:?}");
+            assert_eq!(leftover_temp_files(&dir), 0);
+
+            let read = run(&streaming_download_script(path, policy, true));
+            assert_eq!(read.code, Some(0), "{policy:?}: {}", read.stderr);
+            let mut decoder = DownloadStreamDecoder::new(Some(1024), true);
+            let mut decoded = Vec::new();
+            decoder.push(read.stdout.as_bytes(), &mut decoded).unwrap();
+            decoder.finish(&mut decoded).unwrap();
+            decoder.verify_digest().unwrap();
+            assert_eq!(decoded, b"verified-new", "{policy:?}");
+            assert_eq!(decoder.total_bytes(), Some(12));
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1622,7 +1770,11 @@ mod on_windows {
     fn the_host_refuses_a_device_name_under_local_drive() {
         let device = std::env::temp_dir().join("nul");
         let path = device.to_str().expect("a UTF-8 temporary path");
-        let ran = run(&download_script(path, RemotePathPolicy::LocalDrive));
+        let ran = run(&streaming_download_script(
+            path,
+            RemotePathPolicy::LocalDrive,
+            false,
+        ));
         assert_eq!(ran.code, Some(1), "{}", ran.stderr);
         assert!(ran.stdout.is_empty(), "{}", ran.stdout);
         let refusal = r"RemotePathPolicy::LocalDrive refuses '\\.\nul' (drive type '";
@@ -1641,7 +1793,11 @@ mod on_windows {
             r"\\.\C:\Windows\win.ini",
             r"\\?\C:\Windows\win.ini",
         ] {
-            let ran = run(&download_script(path, RemotePathPolicy::LocalDrive));
+            let ran = run(&streaming_download_script(
+                path,
+                RemotePathPolicy::LocalDrive,
+                false,
+            ));
             assert_eq!(ran.code, Some(1), "{path}: {}", ran.stderr);
             assert!(ran.stdout.is_empty(), "{path}: {}", ran.stdout);
             let refusal = format!("RemotePathPolicy::LocalDrive refuses '{path}' (drive type '')");
@@ -1662,7 +1818,11 @@ mod on_windows {
         let alias = dir.join("NUL~1");
         if alias.exists() {
             let path = alias.to_str().expect("a UTF-8 temporary path");
-            let ran = run(&download_script(path, RemotePathPolicy::LocalDrive));
+            let ran = run(&streaming_download_script(
+                path,
+                RemotePathPolicy::LocalDrive,
+                false,
+            ));
             assert_eq!(ran.code, Some(1), "{}", ran.stderr);
             assert!(ran.stdout.is_empty(), "{}", ran.stdout);
             let refusal = "RemotePathPolicy::LocalDrive refuses '";
@@ -1687,15 +1847,23 @@ mod on_windows {
         for policy in POLICIES {
             let file = dir.join(format!("{policy:?} it's \u{2019} $(Get-Date) $HOME.bin"));
             let path = file.to_str().expect("a UTF-8 temporary path");
-            let escaped = escape_ps_single_quoted(path);
+            let tmp = format!(".winrm-rs-q-{policy:?}.tmp");
+            let stdin = format!("{}\n:END\n", B64.encode(b"abc"));
 
-            let written = run(&upload_script(&escaped, policy, &B64.encode(b"abc"), true));
+            let written = run_with_stdin(
+                &streaming_upload_script(path, policy, &tmp, false),
+                Some(stdin.as_bytes()),
+            );
             assert_eq!(written.code, Some(0), "{policy:?}: {}", written.stderr);
             assert_eq!(std::fs::read(&file).unwrap(), b"abc", "{policy:?}");
 
-            let read = run(&download_script(path, policy));
+            let read = run(&streaming_download_script(path, policy, false));
             assert_eq!(read.code, Some(0), "{policy:?}: {}", read.stderr);
-            assert_eq!(read.stdout.trim_ascii(), B64.encode(b"abc"), "{policy:?}");
+            let mut decoder = DownloadStreamDecoder::new(None, false);
+            let mut decoded = Vec::new();
+            decoder.push(read.stdout.as_bytes(), &mut decoded).unwrap();
+            decoder.finish(&mut decoded).unwrap();
+            assert_eq!(decoded, b"abc", "{policy:?}");
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1709,7 +1877,11 @@ mod on_windows {
             return;
         };
         let path = format!(r"{letter}:\it's $(Get-Date) $HOME~1.bin");
-        let refused = run(&download_script(&path, RemotePathPolicy::LocalDrive));
+        let refused = run(&streaming_download_script(
+            &path,
+            RemotePathPolicy::LocalDrive,
+            false,
+        ));
         assert_eq!(refused.code, Some(1), "{}", refused.stderr);
         let refusal =
             format!("RemotePathPolicy::LocalDrive refuses '{path}' (drive type 'NoRootDirectory')");
@@ -1726,13 +1898,21 @@ mod on_windows {
         };
         let path = format!(r"{letter}:\winrm-rs\missing.bin");
 
-        let refused = run(&download_script(&path, RemotePathPolicy::LocalDrive));
+        let refused = run(&streaming_download_script(
+            &path,
+            RemotePathPolicy::LocalDrive,
+            false,
+        ));
         assert_eq!(refused.code, Some(1), "{}", refused.stderr);
         let refusal =
             format!("RemotePathPolicy::LocalDrive refuses '{path}' (drive type 'NoRootDirectory')");
         assert!(refused.stderr.contains(&refusal), "{}", refused.stderr);
 
-        let unchecked = run(&download_script(&path, RemotePathPolicy::Any));
+        let unchecked = run(&streaming_download_script(
+            &path,
+            RemotePathPolicy::Any,
+            false,
+        ));
         assert_eq!(unchecked.code, Some(1), "{}", unchecked.stderr);
         assert!(
             !unchecked.stderr.contains("RemotePathPolicy"),
@@ -1740,4 +1920,1294 @@ mod on_windows {
             unchecked.stderr
         );
     }
+}
+
+// === Streaming transfer & DownloadStreamDecoder unit / wiremock tests ===
+
+#[test]
+fn transfer_options_debug_redacts_callback_and_token() {
+    let opts = TransferOptions::new()
+        .timeout(Duration::from_secs(10))
+        .cancel(CancellationToken::new())
+        .verify_sha256(true)
+        .max_download_bytes(Some(1024))
+        .on_progress(|_| {});
+    let dbg = format!("{opts:?}");
+    assert!(dbg.contains("TransferOptions"), "{dbg}");
+    assert!(dbg.contains("verify_sha256: true"), "{dbg}");
+    assert!(dbg.contains("<token>"), "{dbg}");
+    assert!(dbg.contains("<callback>"), "{dbg}");
+}
+
+#[test]
+fn download_stream_decoder_handles_split_chunks_metadata_and_sha256() {
+    let payload = b"streaming download payload with \x00 binary bytes!";
+    let digest = hex_lower(&Sha256::digest(payload));
+    let stream = format!(
+        ":SIZE:{}\r\n{}\r\n{}\r\n:SHA256:{}\r\n",
+        payload.len(),
+        B64.encode(&payload[..17]),
+        B64.encode(&payload[17..]),
+        digest,
+    );
+    // Feed 3 bytes at a time to exercise arbitrary split boundaries.
+    let mut dec = DownloadStreamDecoder::new(Some(1024), true);
+    let mut out = Vec::new();
+    for slice in stream.as_bytes().chunks(3) {
+        dec.push(slice, &mut out).unwrap();
+    }
+    dec.finish(&mut out).unwrap();
+    dec.verify_digest().unwrap();
+    assert_eq!(out, payload);
+    assert_eq!(dec.total_bytes(), Some(payload.len() as u64));
+    assert_eq!(dec.bytes_decoded(), payload.len() as u64);
+}
+
+#[test]
+fn download_stream_decoder_flushes_huge_single_line_in_bounded_memory() {
+    // 200 KiB raw -> ~273 KiB single-line base64 with no newlines (> 128 KiB flush threshold).
+    let payload: Vec<u8> = (0u32..200_000).map(|i| (i % 251) as u8).collect();
+    let b64 = B64.encode(&payload);
+    let mut dec = DownloadStreamDecoder::new(Some(300_000), false);
+    let mut out = Vec::new();
+    dec.push(b64.as_bytes(), &mut out).unwrap();
+    assert!(!out.is_empty(), "must flush before EOF to keep RAM O(1)");
+    dec.finish(&mut out).unwrap();
+    assert_eq!(out, payload);
+}
+
+#[test]
+fn download_stream_decoder_rejects_limits_bad_control_lines_and_mismatches() {
+    // :SIZE: over limit fails immediately.
+    let mut dec = DownloadStreamDecoder::new(Some(100), false);
+    let mut out = Vec::new();
+    let err = dec.push(b":SIZE:101\n", &mut out).unwrap_err();
+    assert!(matches!(
+        err,
+        WinrmError::Transfer(TransferError::SizeLimit { limit: 100 })
+    ));
+
+    // Lying :SIZE:10 followed by 20 raw bytes fails incrementally.
+    let mut dec = DownloadStreamDecoder::new(Some(10), false);
+    let data = format!(":SIZE:10\n{}\n", B64.encode([0x41u8; 20]));
+    let err = dec.push(data.as_bytes(), &mut out).unwrap_err();
+    assert!(matches!(
+        err,
+        WinrmError::Transfer(TransferError::SizeLimit { limit: 10 })
+    ));
+
+    // Over-long control line (> 256 bytes) is rejected without OOM.
+    let mut dec = DownloadStreamDecoder::new(None, false);
+    let huge_ctrl = format!(":{}", "A".repeat(300));
+    let err = dec.push(huge_ctrl.as_bytes(), &mut out).unwrap_err();
+    assert!(matches!(
+        err,
+        WinrmError::Transfer(TransferError::Decode(_))
+    ));
+
+    // Unknown control line and duplicate :SIZE: are rejected.
+    let mut dec = DownloadStreamDecoder::new(None, false);
+    assert!(matches!(
+        dec.push(b":UNKNOWN:1\n", &mut out),
+        Err(WinrmError::Transfer(TransferError::Decode(_)))
+    ));
+    let mut dec = DownloadStreamDecoder::new(None, false);
+    dec.push(b":SIZE:1\n", &mut out).unwrap();
+    assert!(matches!(
+        dec.push(b":SIZE:2\n", &mut out),
+        Err(WinrmError::Transfer(TransferError::Decode(_)))
+    ));
+
+    // SHA-256 mismatch and missing digest.
+    let mut dec = DownloadStreamDecoder::new(None, true);
+    let wrong = "0".repeat(64);
+    let s = format!("{}\n:SHA256:{wrong}\n", B64.encode(b"abc"));
+    dec.push(s.as_bytes(), &mut out).unwrap();
+    dec.finish(&mut out).unwrap();
+    assert!(matches!(
+        dec.verify_digest(),
+        Err(WinrmError::Transfer(TransferError::ChecksumMismatch { .. }))
+    ));
+
+    let mut dec = DownloadStreamDecoder::new(None, true);
+    dec.push(B64.encode(b"abc").as_bytes(), &mut out).unwrap();
+    dec.finish(&mut out).unwrap();
+    assert!(matches!(
+        dec.verify_digest(),
+        Err(WinrmError::Transfer(TransferError::Decode(_)))
+    ));
+}
+
+/// Extract every `<rsp:Stream Name="stdin">` payload and `End="true"` flag from
+/// recorded wiremock requests.
+fn recorded_sends(requests: &[wiremock::Request]) -> Vec<(Vec<u8>, bool)> {
+    use crate::soap::namespaces::ACTION_SEND;
+    requests
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .filter(|b| b.contains(ACTION_SEND))
+        .map(|b| {
+            let after = b.split_once(r#"<rsp:Stream Name="stdin""#).unwrap().1;
+            let (attrs, rest) = after.split_once('>').unwrap();
+            let b64 = rest.split_once("</rsp:Stream>").unwrap().0;
+            (B64.decode(b64).unwrap(), attrs.contains(r#"End="true""#))
+        })
+        .collect()
+}
+
+/// Decode all PowerShell `-EncodedCommand` scripts sent in `requests`.
+fn recorded_ps_scripts(requests: &[wiremock::Request]) -> Vec<String> {
+    let (open, close) = ("<rsp:Arguments>", "</rsp:Arguments>");
+    let mut scripts = Vec::new();
+    for req in requests {
+        let body = String::from_utf8_lossy(&req.body);
+        let mut after_flag = false;
+        let mut rest = body.as_ref();
+        while let Some(start) = rest.find(open) {
+            let tail = &rest[start + open.len()..];
+            let Some(end) = tail.find(close) else { break };
+            let val = tail[..end].trim();
+            rest = &tail[end + close.len()..];
+            if after_flag && let Ok(bytes) = B64.decode(val) {
+                let u16s: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                if let Ok(s) = String::from_utf16(&u16s) {
+                    scripts.push(s);
+                }
+            }
+            after_flag = val == "-EncodedCommand";
+        }
+    }
+    scripts
+}
+
+#[tokio::test]
+async fn streaming_upload_10mib_with_progress_and_sha256() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SEND, ACTION_SIGNAL,
+    };
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, ResponseTemplate};
+
+    const SIZE: usize = 10 * 1024 * 1024; // 10 MiB
+    let payload: Vec<u8> = (0u32..SIZE as u32)
+        .map(|i| ((i.wrapping_mul(31)) & 0xFF) as u8)
+        .collect();
+    let expected_sha = hex_lower(&Sha256::digest(&payload));
+
+    let dir = test_dir("upload-10mib");
+    let local = dir.join("big.bin");
+    std::fs::write(&local, &payload).unwrap();
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_CREATE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>S10</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_COMMAND))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>C10</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_SEND))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .mount(&server)
+        .await;
+    let host_stdout = B64.encode(format!(":SHA256:{expected_sha}\r\n").as_bytes());
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_RECEIVE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stdout" CommandId="C10">{host_stdout}</rsp:Stream>
+                <rsp:CommandState CommandId="C10" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                    <rsp:ExitCode>0</rsp:ExitCode>
+                </rsp:CommandState>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+        )))
+        .mount(&server)
+        .await;
+    for action in [ACTION_SIGNAL, ACTION_DELETE] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(action))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let mut progress_events = Vec::new();
+    let client = transfer_test_client(server.address().port());
+    let uploaded = client
+        .upload_file_with_options(
+            "127.0.0.1",
+            &local,
+            r"C:\temp\big.bin",
+            TransferOptions::new()
+                .verify_sha256(true)
+                .on_progress(|p| progress_events.push(p)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploaded, SIZE as u64);
+    assert!(
+        progress_events.len() >= 160,
+        "expected >=160 progress ticks"
+    );
+    assert_eq!(
+        progress_events.last().copied(),
+        Some(TransferProgress {
+            bytes_transferred: SIZE as u64,
+            total_bytes: Some(SIZE as u64),
+        })
+    );
+    for w in progress_events.windows(2) {
+        assert!(w[0].bytes_transferred <= w[1].bytes_transferred);
+    }
+
+    let requests = server.received_requests().await.unwrap();
+    // Exactly ONE PowerShell command for the entire 10 MiB file.
+    assert_eq!(recorded_ps_scripts(&requests).len(), 1);
+    let sends = recorded_sends(&requests);
+    assert!(sends.len() >= 160);
+    // Every Send envelope stays within max_envelope_size (153,600).
+    for req in &requests {
+        if String::from_utf8_lossy(&req.body).contains(ACTION_SEND) {
+            assert!(
+                req.body.len() <= 153_600,
+                "Send envelope {} exceeded 153600",
+                req.body.len()
+            );
+        }
+    }
+    // Reassemble every base64 line from stdin and verify bit-for-bit equality + SHA256 sentinel.
+    let mut stdin_text = String::new();
+    for (i, (chunk, end)) in sends.iter().enumerate() {
+        assert_eq!(*end, i + 1 == sends.len());
+        stdin_text.push_str(std::str::from_utf8(chunk).unwrap());
+    }
+    let mut reconstructed = Vec::with_capacity(SIZE);
+    let mut saw_sha = None;
+    for line in stdin_text.lines() {
+        if let Some(hex) = line.strip_prefix(":SHA256:") {
+            saw_sha = Some(hex.to_string());
+        } else if !line.is_empty() {
+            reconstructed.extend_from_slice(&B64.decode(line).unwrap());
+        }
+    }
+    assert_eq!(saw_sha.as_deref(), Some(expected_sha.as_str()));
+    assert_eq!(reconstructed, payload);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn streaming_upload_mid_transfer_error_runs_remote_temp_cleanup_and_closes_shell() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SEND, ACTION_SIGNAL,
+    };
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_CREATE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>S-ERR</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_COMMAND))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>C-ERR</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    // First Send succeeds, second Send fails with HTTP 503.
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_SEND))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_SEND))
+        .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
+        .mount(&server)
+        .await;
+    // Cleanup command's Receive returns Done(0).
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_RECEIVE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:CommandState CommandId="C-ERR" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                    <rsp:ExitCode>0</rsp:ExitCode>
+                </rsp:CommandState>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
+        ))
+        .mount(&server)
+        .await;
+    for action in [ACTION_SIGNAL, ACTION_DELETE] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(action))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let dir = test_dir("upload-mid-err");
+    let local = dir.join("multi.bin");
+    // 100 KiB -> 2 Send chunks (64 KiB + 36 KiB).
+    std::fs::write(&local, vec![0xABu8; 100 * 1024]).unwrap();
+
+    let client = transfer_test_client(server.address().port());
+    let err = client
+        .upload_file("127.0.0.1", &local, r"C:\temp\multi.bin")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WinrmError::HttpStatus { status: 503, .. }),
+        "{err:?}"
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    let scripts = recorded_ps_scripts(&requests);
+    assert_eq!(
+        scripts.len(),
+        2,
+        "expected upload + temp cleanup: {scripts:?}"
+    );
+    assert!(
+        scripts[1].contains("[IO.File]::Delete($tmp)"),
+        "second command must clean up remote temp file: {}",
+        scripts[1]
+    );
+    // Both scripts must reference the exact same generated `.winrm-rs-*.tmp` name.
+    let extract_tmp = |s: &str| {
+        let start = s.find(".winrm-rs-").expect("temp name");
+        let end = s[start..].find('\'').expect("end quote");
+        s[start..start + end].to_string()
+    };
+    assert_eq!(extract_tmp(&scripts[0]), extract_tmp(&scripts[1]));
+    assert!(
+        requests
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.body).contains(ACTION_DELETE)),
+        "shell must be deleted"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn streaming_upload_surfaces_host_local_drive_refusal_when_send_gets_pipe_fault() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SEND, ACTION_SIGNAL,
+    };
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_CREATE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>S-REF</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_COMMAND))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>C-REF</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    // Host exited immediately on drive check, so Send receives a SOAP fault.
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_SEND))
+        .respond_with(ResponseTemplate::new(500).set_body_string(
+            r#"<s:Envelope><s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:InternalError</s:Value></s:Subcode></s:Code><s:Reason><s:Text xml:lang="en-US">The pipe has been ended.</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"#,
+        ))
+        .mount(&server)
+        .await;
+    let refusal =
+        B64.encode(b"RemotePathPolicy::LocalDrive refuses 'T:\\f.bin' (drive type 'Network')\r\n");
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_RECEIVE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stderr" CommandId="C-REF">{refusal}</rsp:Stream>
+                <rsp:CommandState CommandId="C-REF" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                    <rsp:ExitCode>1</rsp:ExitCode>
+                </rsp:CommandState>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+        )))
+        .mount(&server)
+        .await;
+    for action in [ACTION_SIGNAL, ACTION_DELETE] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(action))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let dir = test_dir("upload-refusal");
+    let local = dir.join("f.bin");
+    std::fs::write(&local, b"data").unwrap();
+
+    let client = transfer_test_client(server.address().port());
+    let err = client
+        .upload_file("127.0.0.1", &local, r"T:\f.bin")
+        .await
+        .unwrap_err();
+    match err {
+        WinrmError::Transfer(TransferError::Host(msg)) => {
+            assert!(
+                msg.contains(
+                    "RemotePathPolicy::LocalDrive refuses 'T:\\f.bin' (drive type 'Network')"
+                ),
+                "{msg}"
+            );
+        }
+        other => panic!("expected TransferError::Host, got {other:?}"),
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn streaming_upload_detects_sha256_mismatch_and_refuses_directory_locally() {
+    let dir = test_dir("upload-sha-mismatch");
+    let local = dir.join("f.bin");
+    std::fs::write(&local, b"hello").unwrap();
+
+    // Passing a directory fails locally with zero HTTP traffic.
+    let unused = wiremock::MockServer::start().await;
+    let unused_client = transfer_test_client(unused.address().port());
+    let err = unused_client
+        .upload_file("127.0.0.1", &dir, r"C:\temp\dir.bin")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        WinrmError::Transfer(TransferError::LocalRead { .. })
+    ));
+    assert!(unused.received_requests().await.unwrap().is_empty());
+
+    // Host reporting a wrong SHA-256 fails with ChecksumMismatch.
+    let server = wiremock::MockServer::start().await;
+    let wrong_stdout = B64.encode(format!(":SHA256:{}\r\n", "0".repeat(64)).as_bytes());
+    mount_transfer_mocks(&server, &wrong_stdout, None).await;
+    let client = transfer_test_client(server.address().port());
+    let err = client
+        .upload_file_with_options(
+            "127.0.0.1",
+            &local,
+            r"C:\temp\f.bin",
+            TransferOptions::new().verify_sha256(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            WinrmError::Transfer(TransferError::ChecksumMismatch { .. })
+        ),
+        "{err:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn streaming_download_10mib_with_progress_and_sha256() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SIGNAL,
+    };
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, ResponseTemplate};
+
+    const SIZE: usize = 10 * 1024 * 1024; // 10 MiB
+    let payload: Vec<u8> = (0u32..SIZE as u32)
+        .map(|i| ((i.wrapping_mul(17)) & 0xFF) as u8)
+        .collect();
+    let expected_sha = hex_lower(&Sha256::digest(&payload));
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_CREATE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>DL10</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_COMMAND))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>DLC10</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+
+    // Split the 10 MiB download across 5 Receive polls (2 MiB raw each),
+    // each carrying 64 KiB base64 lines plus :SIZE: on the first and :SHA256: on the last.
+    // Use a client with max_output_bytes = Some(1024) to PROVE streaming
+    // downloads are no longer constrained by max_output_bytes!
+    let polls: Vec<&[u8]> = payload.chunks(2 * 1024 * 1024).collect();
+    for (idx, chunk) in polls.iter().enumerate() {
+        use std::fmt::Write as _;
+
+        let mut text = String::new();
+        if idx == 0 {
+            let _ = write!(text, ":SIZE:{SIZE}\r\n");
+        }
+        for block in chunk.chunks(65_536) {
+            text.push_str(&B64.encode(block));
+            text.push_str("\r\n");
+        }
+        let is_last = idx + 1 == polls.len();
+        if is_last {
+            let _ = write!(text, ":SHA256:{expected_sha}\r\n");
+        }
+        let state = if is_last {
+            r#"<rsp:CommandState CommandId="DLC10" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done"><rsp:ExitCode>0</rsp:ExitCode></rsp:CommandState>"#
+        } else {
+            r#"<rsp:CommandState CommandId="DLC10" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running"/>"#
+        };
+        let body = format!(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stdout" CommandId="DLC10">{}</rsp:Stream>
+                {state}
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
+            B64.encode(text.as_bytes()),
+        );
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_RECEIVE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    for action in [ACTION_SIGNAL, ACTION_DELETE] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(action))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    // Set max_output_bytes to just 1 KiB — download must STILL succeed because
+    // it streams to disk under max_download_bytes (1 GiB default), AND allow a
+    // generous max_envelope_size for the 2 MiB mock Receive responses.
+    let config = crate::config::WinrmConfig {
+        port: Some(server.address().port()),
+        auth_method: crate::config::AuthMethod::Basic,
+        encryption: crate::config::EncryptionMode::Never,
+        max_envelope_size: 4 * 1024 * 1024,
+        max_output_bytes: Some(1024),
+        ..crate::config::WinrmConfig::http()
+    };
+    let client =
+        WinrmClient::new(config, crate::config::WinrmCredentials::new("u", "p", "")).unwrap();
+
+    let dir = test_dir("download-10mib");
+    let dest = dir.join("big.bin");
+    let mut progress_events = Vec::new();
+    let downloaded = client
+        .download_file_with_options(
+            "127.0.0.1",
+            r"C:\temp\big.bin",
+            &dest,
+            TransferOptions::new()
+                .verify_sha256(true)
+                .on_progress(|p| progress_events.push(p)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(downloaded, SIZE as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert_eq!(leftover_temp_files(&dir), 0);
+    assert_eq!(progress_events.len(), 5);
+    assert_eq!(
+        progress_events.last().copied(),
+        Some(TransferProgress {
+            bytes_transferred: SIZE as u64,
+            total_bytes: Some(SIZE as u64),
+        })
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn streaming_download_prevalidates_local_path_before_sending() {
+    let server = wiremock::MockServer::start().await;
+    let client = transfer_test_client(server.address().port());
+    let dir = test_dir("dl-prevalidate");
+
+    // 1. Existing directory as destination.
+    let err = client
+        .download_file("127.0.0.1", r"C:\temp\f.bin", &dir)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        WinrmError::Transfer(TransferError::LocalWrite { .. })
+    ));
+
+    // 2. Non-existent parent directory.
+    let missing_parent = dir.join("no-such-dir").join("f.bin");
+    let err = client
+        .download_file("127.0.0.1", r"C:\temp\f.bin", &missing_parent)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        WinrmError::Transfer(TransferError::LocalWrite { .. })
+    ));
+
+    // 3. Symlink destination (Unix).
+    #[cfg(unix)]
+    {
+        let target = dir.join("target.bin");
+        let link = dir.join("link.bin");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = client
+            .download_file("127.0.0.1", r"C:\temp\f.bin", &link)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WinrmError::Transfer(TransferError::LocalWrite { .. })
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
+
+    // Zero HTTP requests must have been sent for any of the above.
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(leftover_temp_files(&dir), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn streaming_download_enforces_max_download_bytes_and_preserves_existing_file() {
+    let server = wiremock::MockServer::start().await;
+    let payload = b"0123456789abcdef"; // 16 bytes
+    let stdout = format!(":SIZE:16\r\n{}\r\n", B64.encode(payload));
+    mount_transfer_mocks(&server, &B64.encode(stdout.as_bytes()), None).await;
+
+    let dir = test_dir("dl-max-bytes");
+    let dest = dir.join("existing.bin");
+    std::fs::write(&dest, b"original").unwrap();
+
+    // Builder-level cap rejects 16-byte download when capped at 8 bytes.
+    let capped_client = WinrmClient::builder(crate::config::WinrmConfig {
+        port: Some(server.address().port()),
+        auth_method: crate::config::AuthMethod::Basic,
+        encryption: crate::config::EncryptionMode::Never,
+        ..crate::config::WinrmConfig::http()
+    })
+    .credentials(crate::config::WinrmCredentials::new("u", "p", ""))
+    .max_download_bytes(Some(8))
+    .build()
+    .unwrap();
+
+    let err = capped_client
+        .download_file("127.0.0.1", r"C:\temp\f.bin", &dest)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            WinrmError::Transfer(TransferError::SizeLimit { limit: 8 })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+    assert_eq!(leftover_temp_files(&dir), 0);
+
+    // Per-transfer override `max_download_bytes(None)` lifts the cap.
+    let n = capped_client
+        .download_file_with_options(
+            "127.0.0.1",
+            r"C:\temp\f.bin",
+            &dest,
+            TransferOptions::new().max_download_bytes(None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 16);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert_eq!(leftover_temp_files(&dir), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn streaming_download_sha256_mismatch_leaves_existing_file_untouched() {
+    let server = wiremock::MockServer::start().await;
+    let payload = b"corrupted payload";
+    let stdout = format!(
+        ":SIZE:{}\r\n{}\r\n:SHA256:{}\r\n",
+        payload.len(),
+        B64.encode(payload),
+        "f".repeat(64)
+    );
+    mount_transfer_mocks(&server, &B64.encode(stdout.as_bytes()), None).await;
+
+    let dir = test_dir("dl-sha-mismatch");
+    let dest = dir.join("dest.bin");
+    std::fs::write(&dest, b"safe-original").unwrap();
+
+    let client = transfer_test_client(server.address().port());
+    let err = client
+        .download_file_with_options(
+            "127.0.0.1",
+            r"C:\temp\f.bin",
+            &dest,
+            TransferOptions::new().verify_sha256(true),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            WinrmError::Transfer(TransferError::ChecksumMismatch { .. })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), b"safe-original");
+    assert_eq!(leftover_temp_files(&dir), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn streaming_upload_and_download_with_progress_wrappers_handle_empty_files() {
+    let server = wiremock::MockServer::start().await;
+    let empty_dl = B64.encode(b":SIZE:0\r\n");
+    mount_transfer_mocks(&server, &empty_dl, None).await;
+
+    let dir = test_dir("empty-progress");
+    let src = dir.join("empty_in.bin");
+    let dst = dir.join("empty_out.bin");
+    std::fs::write(&src, b"").unwrap();
+
+    let client = transfer_test_client(server.address().port());
+    let mut up_ticks = Vec::new();
+    let up = client
+        .upload_file_with_progress("127.0.0.1", &src, r"C:\temp\empty.bin", |p| {
+            up_ticks.push(p);
+        })
+        .await
+        .unwrap();
+    assert_eq!(up, 0);
+    assert_eq!(
+        up_ticks,
+        vec![TransferProgress {
+            bytes_transferred: 0,
+            total_bytes: Some(0),
+        }]
+    );
+
+    let mut down_ticks = Vec::new();
+    let down = client
+        .download_file_with_progress("127.0.0.1", r"C:\temp\empty.bin", &dst, |p| {
+            down_ticks.push(p);
+        })
+        .await
+        .unwrap();
+    assert_eq!(down, 0);
+    assert_eq!(std::fs::read(&dst).unwrap(), b"");
+    assert_eq!(
+        down_ticks,
+        vec![TransferProgress {
+            bytes_transferred: 0,
+            total_bytes: Some(0),
+        }]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn download_stream_decoder_rejects_padding_flood_and_whitespace_flood() {
+    let mut out = Vec::new();
+    // Leading '=' at start of base64 line is rejected.
+    let mut dec = DownloadStreamDecoder::new(Some(1024), false);
+    assert!(matches!(
+        dec.push(b"====\n", &mut out),
+        Err(WinrmError::Transfer(TransferError::Decode(_)))
+    ));
+
+    // More than 2 '=' padding characters in a line is rejected immediately.
+    let mut dec = DownloadStreamDecoder::new(Some(1024), false);
+    assert!(matches!(
+        dec.push(b"QQ===\n", &mut out),
+        Err(WinrmError::Transfer(TransferError::Decode(_)))
+    ));
+
+    // Whitespace between '=' padding characters is rejected.
+    let mut dec = DownloadStreamDecoder::new(Some(1024), false);
+    assert!(matches!(
+        dec.push(b"QQ= =\n", &mut out),
+        Err(WinrmError::Transfer(TransferError::Decode(_)))
+    ));
+
+    // Huge '=' flood without newlines fails immediately (no OOM).
+    let mut dec = DownloadStreamDecoder::new(None, false);
+    let mut flood = b"QQ".to_vec();
+    flood.extend(std::iter::repeat_n(b'=', 200_000));
+    assert!(matches!(
+        dec.push(&flood, &mut out),
+        Err(WinrmError::Transfer(TransferError::Decode(_)))
+    ));
+
+    // Whitespace-only flood trips max_wire_bytes -> SizeLimit.
+    let mut dec = DownloadStreamDecoder::new(Some(16), false);
+    let spaces = vec![b' '; 100_000];
+    assert!(matches!(
+        dec.push(&spaces, &mut out),
+        Err(WinrmError::Transfer(TransferError::SizeLimit { limit: 16 }))
+    ));
+}
+
+#[test]
+fn parse_upload_sha256_strict_validation() {
+    let valid_upper = format!(":SHA256:{}\r\n", "AB".repeat(32));
+    assert_eq!(
+        parse_upload_sha256(valid_upper.as_bytes()).unwrap(),
+        Some("ab".repeat(32))
+    );
+    assert_eq!(parse_upload_sha256(b"").unwrap(), None);
+    assert!(matches!(
+        parse_upload_sha256(&[0xff, 0xfe]),
+        Err(WinrmError::Transfer(TransferError::Decode(_)))
+    ));
+    assert!(matches!(
+        parse_upload_sha256(b":SHA256:not-a-hex-digest\r\n"),
+        Err(WinrmError::Transfer(TransferError::Decode(_)))
+    ));
+    let dup = format!(
+        ":SHA256:{}\r\n:SHA256:{}\r\n",
+        "a".repeat(64),
+        "b".repeat(64)
+    );
+    assert!(matches!(
+        parse_upload_sha256(dup.as_bytes()),
+        Err(WinrmError::Transfer(TransferError::Decode(_)))
+    ));
+}
+
+#[tokio::test]
+async fn streaming_upload_host_sha256_mismatch_with_nonzero_exit_reports_checksum_mismatch() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SEND, ACTION_SIGNAL,
+    };
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_CREATE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>S-MM</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_COMMAND))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>C-MM</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_SEND))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .mount(&server)
+        .await;
+    let wrong_hex = "0".repeat(64);
+    let stdout = B64.encode(format!(":SHA256:{wrong_hex}\r\n").as_bytes());
+    let stderr = B64.encode(b"SHA-256 mismatch");
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_RECEIVE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stdout" CommandId="C-MM">{stdout}</rsp:Stream>
+                <rsp:Stream Name="stderr" CommandId="C-MM">{stderr}</rsp:Stream>
+                <rsp:CommandState CommandId="C-MM" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                    <rsp:ExitCode>1</rsp:ExitCode>
+                </rsp:CommandState>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+        )))
+        .mount(&server)
+        .await;
+    for action in [ACTION_SIGNAL, ACTION_DELETE] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(action))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let dir = test_dir("upload-host-sha-nonzero");
+    let local = dir.join("f.bin");
+    std::fs::write(&local, b"payload").unwrap();
+
+    let client = transfer_test_client(server.address().port());
+    let err = client
+        .upload_file_with_options(
+            "127.0.0.1",
+            &local,
+            r"C:\temp\f.bin",
+            TransferOptions::new().verify_sha256(true),
+        )
+        .await
+        .unwrap_err();
+    match err {
+        WinrmError::Transfer(TransferError::ChecksumMismatch { expected, actual }) => {
+            assert_eq!(expected, hex_lower(&Sha256::digest(b"payload")));
+            assert_eq!(actual, wrong_hex);
+        }
+        other => panic!("expected ChecksumMismatch, got {other:?}"),
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn streaming_upload_early_exit_handles_exit_zero_running_fault_and_split_clixml() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SEND, ACTION_SIGNAL,
+    };
+    use wiremock::matchers::{body_string_contains, method};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let dir = test_dir("upload-early-edge");
+    let local = dir.join("f.bin");
+    std::fs::write(&local, b"data").unwrap();
+
+    let soap_fault = r#"<s:Envelope><s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:InternalError</s:Value></s:Subcode></s:Code><s:Reason><s:Text xml:lang="en-US">The pipe has been ended.</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"#;
+
+    // 1. Send gets SOAP fault, Receive says Done with ExitCode 0 -> must NOT
+    // return Ok; returns the original Send SOAP fault.
+    {
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_CREATE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>S1</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_COMMAND))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>C1</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SEND))
+            .respond_with(ResponseTemplate::new(500).set_body_string(soap_fault))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_RECEIVE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                    <rsp:CommandState CommandId="C1" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                        <rsp:ExitCode>0</rsp:ExitCode>
+                    </rsp:CommandState>
+                </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
+            ))
+            .mount(&server)
+            .await;
+        for action in [ACTION_SIGNAL, ACTION_DELETE] {
+            Mock::given(method("POST"))
+                .and(body_string_contains(action))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+                )
+                .mount(&server)
+                .await;
+        }
+        let client = transfer_test_client(server.address().port());
+        let err = client
+            .upload_file("127.0.0.1", &local, r"C:\temp\f.bin")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, WinrmError::Soap(SoapError::Fault { .. })),
+            "expected Send fault, got {err:?}"
+        );
+    }
+
+    // 2. Send gets SOAP fault, Receive stays Running (never Done) -> bounded
+    // drain returns Send SOAP fault without hanging.
+    {
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_CREATE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>S2</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_COMMAND))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>C2</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SEND))
+            .respond_with(ResponseTemplate::new(500).set_body_string(soap_fault))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_RECEIVE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                    <rsp:CommandState CommandId="C2" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running"/>
+                </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
+            ))
+            .mount(&server)
+            .await;
+        for action in [ACTION_SIGNAL, ACTION_DELETE] {
+            Mock::given(method("POST"))
+                .and(body_string_contains(action))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+                )
+                .mount(&server)
+                .await;
+        }
+        let cfg = crate::config::WinrmConfig {
+            port: Some(server.address().port()),
+            auth_method: crate::config::AuthMethod::Basic,
+            encryption: crate::config::EncryptionMode::Never,
+            operation_timeout_secs: 1,
+            ..crate::config::WinrmConfig::http()
+        };
+        let client =
+            WinrmClient::new(cfg, crate::config::WinrmCredentials::new("u", "p", "")).unwrap();
+        let err = client
+            .upload_file("127.0.0.1", &local, r"C:\temp\f.bin")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, WinrmError::Soap(SoapError::Fault { .. })),
+            "expected Send fault, got {err:?}"
+        );
+    }
+
+    // 3. Split Server 2025 CLIXML across two Receive polls during early exit.
+    {
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_CREATE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>S3</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_COMMAND))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>C3</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SEND))
+            .respond_with(ResponseTemplate::new(500).set_body_string(soap_fault))
+            .mount(&server)
+            .await;
+        let part1 = B64.encode(b"#< CLIXML\r\n");
+        let part2 =
+            B64.encode(b"<Objs><S S=\"Error\">remote path is a directory_x000D__x000A_</S></Objs>");
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_RECEIVE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                    <rsp:Stream Name="stderr" CommandId="C3">{part1}</rsp:Stream>
+                    <rsp:CommandState CommandId="C3" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running"/>
+                </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+            )))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_RECEIVE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                    <rsp:Stream Name="stderr" CommandId="C3">{part2}</rsp:Stream>
+                    <rsp:CommandState CommandId="C3" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                        <rsp:ExitCode>1</rsp:ExitCode>
+                    </rsp:CommandState>
+                </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+            )))
+            .mount(&server)
+            .await;
+        for action in [ACTION_SIGNAL, ACTION_DELETE] {
+            Mock::given(method("POST"))
+                .and(body_string_contains(action))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+                )
+                .mount(&server)
+                .await;
+        }
+        let client = transfer_test_client(server.address().port());
+        let err = client
+            .upload_file("127.0.0.1", &local, r"C:\temp\dir")
+            .await
+            .unwrap_err();
+        match err {
+            WinrmError::Transfer(TransferError::Host(msg)) => {
+                assert!(msg.contains("remote path is a directory"), "{msg}");
+                assert!(!msg.contains("<Objs>"), "raw CLIXML leaked: {msg}");
+            }
+            other => panic!("expected decoded TransferError::Host, got {other:?}"),
+        }
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_download_sink_staged_in_place_direct_in_place_and_drop_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = test_dir("sink-paths");
+
+    // 1. AtomicTemp Drop without commit/abort cleans up staging file.
+    {
+        let dest = dir.join("dropped-atomic.bin");
+        let mut sink = LocalDownloadSink::prepare(&dest, true).await.unwrap();
+        sink.write_chunk(b"").await.unwrap();
+        sink.write_chunk(b"partial").await.unwrap();
+        assert_eq!(leftover_temp_files(&dir), 1);
+        drop(sink);
+        assert_eq!(leftover_temp_files(&dir), 0);
+        assert!(!dest.exists());
+    }
+
+    // 2. Hard-linked destination uses StagedInPlace: original stays intact
+    // until commit (even after write_chunk!), abort/drop leave it untouched,
+    // and commit copies staged bytes into both links while stripping set-id.
+    {
+        let dest = dir.join("linked.bin");
+        let other = dir.join("linked-other.bin");
+        std::fs::write(&dest, b"original-linked").unwrap();
+        std::fs::hard_link(&dest, &other).unwrap();
+
+        // Abort after writing chunks leaves original untouched.
+        let mut sink = LocalDownloadSink::prepare(&dest, true).await.unwrap();
+        sink.write_chunk(b"staged-abort").await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original-linked");
+        sink.abort().await;
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original-linked");
+        assert_eq!(leftover_temp_files(&dir), 0);
+
+        // Drop without commit/abort cleans up staging file.
+        let mut sink = LocalDownloadSink::prepare(&dest, true).await.unwrap();
+        sink.write_chunk(b"staged-drop").await.unwrap();
+        drop(sink);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original-linked");
+        assert_eq!(leftover_temp_files(&dir), 0);
+
+        // Commit replaces both links cleanly and clears set-id bits.
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o2644)).unwrap();
+        let mut sink = LocalDownloadSink::prepare(&dest, true).await.unwrap();
+        sink.write_chunk(b"part1-").await.unwrap();
+        sink.write_chunk(b"part2").await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original-linked");
+        sink.commit().await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"part1-part2");
+        assert_eq!(std::fs::read(&other).unwrap(), b"part1-part2");
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o6000,
+            0
+        );
+        assert_eq!(leftover_temp_files(&dir), 0);
+
+        // Empty commit truncates both links to 0 bytes.
+        let sink = LocalDownloadSink::prepare(&dest, true).await.unwrap();
+        sink.commit().await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"");
+        assert_eq!(std::fs::read(&other).unwrap(), b"");
+        assert_eq!(leftover_temp_files(&dir), 0);
+    }
+
+    // 3. Read-only parent dir uses DirectInPlace: refused when require_staging
+    // is true, allowed when false (both non-empty and 0-byte commits + abort).
+    {
+        let ro_dir = dir.join("ro");
+        std::fs::create_dir(&ro_dir).unwrap();
+        let dest = ro_dir.join("file.bin");
+        std::fs::write(&dest, b"before").unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        if std::fs::write(ro_dir.join("probe"), b"").is_ok() {
+            let _ = std::fs::remove_file(ro_dir.join("probe"));
+            eprintln!("read-only dir is writable here (root): DirectInPlace check skipped");
+        } else {
+            let refused = LocalDownloadSink::prepare(&dest, true).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(WinrmError::Transfer(TransferError::LocalWrite { .. }))
+                ),
+                "expected refusal when staging is required"
+            );
+            assert_eq!(std::fs::read(&dest).unwrap(), b"before");
+
+            // Abort before any write leaves file untouched.
+            let sink = LocalDownloadSink::prepare(&dest, false).await.unwrap();
+            sink.abort().await;
+            assert_eq!(std::fs::read(&dest).unwrap(), b"before");
+
+            // Write + commit replaces in place.
+            let mut sink = LocalDownloadSink::prepare(&dest, false).await.unwrap();
+            sink.write_chunk(b"direct-1").await.unwrap();
+            sink.write_chunk(b"-direct-2").await.unwrap();
+            sink.commit().await.unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"direct-1-direct-2");
+
+            // 0-byte commit truncates in place.
+            let sink = LocalDownloadSink::prepare(&dest, false).await.unwrap();
+            sink.commit().await.unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), b"");
+        }
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
 }

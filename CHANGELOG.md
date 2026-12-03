@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Streaming file transfers with composable options**: `TransferOptions`,
+  `TransferProgress`, `WinrmClient::upload_file_with_progress`,
+  `WinrmClient::upload_file_with_options`,
+  `WinrmClient::download_file_with_progress`,
+  `WinrmClient::download_file_with_options`, and
+  `WinrmClientBuilder::max_download_bytes` (default 1 GiB; `None` disables
+  the cap), supporting progress callbacks, per-transfer download size caps,
+  and optional end-to-end SHA-256 verification.
+- `TransferError::SizeLimit { limit }` and
+  `TransferError::ChecksumMismatch { expected, actual }`.
+
+### Changed
+
+- **Streaming `upload_file*`**: launches a single
+  `powershell.exe -NoProfile -NonInteractive` process per transfer, streams
+  the local file asynchronously via `tokio::fs::File` (O(1) RAM) in base64
+  chunks sized to `max_envelope_size` (up to 64 KiB raw per `Send`) over
+  `stdin` instead of placing file bytes on the command line, stages into a
+  unique remote `.winrm-rs-<uuid>.tmp` file, atomically replaces the
+  destination (`[IO.File]::Replace($tmp, $p, [NullString]::Value, $true)` /
+  `[IO.File]::Move`) only after an explicit `:END` / `:SHA256:<hex>`
+  sentinel, and removes the remote temp file on error, timeout, or
+  cancellation. Both layers of `RemotePathPolicy::LocalDrive` are preserved.
+- **Streaming `download_file*`**: pre-validates `local_path` before opening
+  a remote shell, streams 64 KiB base64 lines from a single remote
+  PowerShell process through an O(1)-RAM incremental decoder
+  (`DownloadStreamDecoder`) directly into a mode-`0600` local staging file
+  (including staged-in-place commits for hard-linked or cross-owner targets),
+  and lifts the former 48 MiB `max_output_bytes` ceiling in favour of
+  `max_download_bytes`.
+- **Large PowerShell scripts (> 8,100 characters)**: all five
+  `run_powershell*` methods on `WinrmClient` and `Shell` automatically
+  switch from `-EncodedCommand` to `-Command -` and stream UTF-8 chunks over
+  `stdin` (`Send`, relying on `WINRS_CODEPAGE=65001`) whenever the encoded
+  command line would exceed `cmd.exe`'s 8,191-character limit, preserving
+  stdout, exit codes, and CLIXML stderr decoding.
+
 ## [3.1.0] - 2026-12-03
 
 Protocol, security, and API ergonomics hardening on top of 3.0.0, with no

@@ -312,7 +312,7 @@ println!("{}", String::from_utf8_lossy(&output.stdout));
 
 `args` are joined into one `cmd.exe` command line on the host: never put untrusted text in them. See `WinrmClient::run_command`.
 
-To pass an untrusted value to the host, put it in a `run_powershell` script as a literal built with `winrm_rs::quote_powershell_string`: the script reaches PowerShell unchanged through `-EncodedCommand`, and the quoted value is one verbatim string whatever it holds.
+To pass an untrusted value to the host, put it in a `run_powershell` script as a literal built with `winrm_rs::quote_powershell_string`: the script reaches PowerShell unchanged (via `-EncodedCommand`, or streamed as UTF-8 over `stdin` with `-Command -` when longer than `cmd.exe`'s 8,191-character limit), and the quoted value is one verbatim string whatever it holds.
 
 ```rust
 let script = format!("Get-Item -LiteralPath {}", winrm_rs::quote_powershell_string(user_path));
@@ -368,9 +368,13 @@ Basic a UNC path is reached with your credentials: never pass an untrusted
 path. On the host, blocking outbound SMB (445) and WebDAV, the "Network
 security: Restrict NTLM: Outgoing NTLM traffic to remote servers" policy, a
 disabled WebClient service and Kerberos constrained delegation instead of
-CredSSP all limit what such a path can reach. Uploads put the file content
-on the remote `powershell.exe` command line, which command-line auditing
-(event 4688) and script block logging (event 4104) record.
+CredSSP all limit what such a path can reach. Uploads stream the file content
+over `stdin` inside sealed/TLS WinRM `Send` envelopes (not on the
+`powershell.exe` command line); downloads stream base64 on `stdout`, which
+PowerShell transcription on the host records if enabled. Use
+`upload_file_with_options` / `download_file_with_options` (and `TransferOptions`)
+for progress callbacks, per-transfer download limits, or end-to-end SHA-256
+verification.
 
 To reach shares on purpose, typically a CredSSP double-hop, build the client
 with `RemotePathPolicy::Any`. Only the builder chooses the policy:

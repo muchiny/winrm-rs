@@ -123,9 +123,12 @@ We will credit reporters in the release notes and CHANGELOG (unless you prefer t
   `WinrmClientBuilder::log_soap_bodies(true)`.
 - Resource use within the bounds the rustdoc documents. Each HTTP response
   body is capped at 4 × max(`max_envelope_size`, 512 KiB). The stdout and
-  stderr of `run_command`, `run_powershell`, `Shell::run_command`, `run_wql`
-  and `download_file` are capped at `max_output_bytes` (default 64 MiB;
-  `None` removes the cap). The streaming API (`Shell::receive_next`) returns
+  stderr of `run_command`, `run_powershell`, `Shell::run_command`, and `run_wql`
+  are capped at `max_output_bytes` (default 64 MiB; `None` removes the cap).
+  Streaming `download_file*` transfers are capped at `max_download_bytes`
+  (default 1 GiB on `WinrmClientBuilder::max_download_bytes`, overridable per
+  transfer via `TransferOptions::max_download_bytes`; `None` removes the cap),
+  with O(1) client memory. The streaming API (`Shell::receive_next`) returns
   each response as it arrives, so the caller bounds what it accumulates.
   `run_command` and `run_powershell` wait as long as the command runs: bound
   them with the `*_with_timeout` or `*_with_cancel` variants.

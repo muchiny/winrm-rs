@@ -12,7 +12,10 @@ use tokio::time::Instant;
 use tracing::debug;
 
 use crate::builder::WinrmClientBuilder;
-use crate::command::{CommandOutput, NON_INTERACTIVE_FLAGS, encode_powershell_command};
+use crate::command::{
+    CommandOutput, NON_INTERACTIVE_FLAGS, POWERSHELL_EXE, encode_powershell_command,
+    encoded_powershell_fits, send_stdin_chunk_size, split_utf8_chunk,
+};
 use crate::config::{WinrmConfig, WinrmCredentials};
 use crate::error::WinrmError;
 use crate::shell::{Shell, ShellKind};
@@ -110,6 +113,9 @@ pub struct WinrmClient {
     pub(crate) transport: HttpTransport,
     /// Which `remote_path` forms the transfer methods accept.
     pub(crate) remote_path_policy: crate::transfer::RemotePathPolicy,
+    /// Maximum raw bytes accepted by streaming `download_file*` calls
+    /// (`None` disables the cap).
+    pub(crate) max_download_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for WinrmClient {
@@ -119,6 +125,7 @@ impl std::fmt::Debug for WinrmClient {
         f.debug_struct("WinrmClient")
             .field("config", self.transport.config())
             .field("remote_path_policy", &self.remote_path_policy)
+            .field("max_download_bytes", &self.max_download_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -160,6 +167,7 @@ impl WinrmClient {
         Ok(Self {
             transport: HttpTransport::new_with(config, credentials, opts)?,
             remote_path_policy: crate::transfer::RemotePathPolicy::default(),
+            max_download_bytes: Some(crate::transfer::DEFAULT_MAX_DOWNLOAD_BYTES),
         })
     }
 
@@ -532,15 +540,163 @@ impl WinrmClient {
 
     // --- High-level operations ---
 
+    /// Whether `run_powershell*` launches PowerShell with `-NoProfile -NonInteractive`.
+    pub(crate) fn non_interactive_powershell(&self) -> bool {
+        self.transport.options().non_interactive_powershell
+    }
+
     /// The `powershell.exe` arguments for an encoded script: the
     /// non-interactive flags first when the builder asked for them.
     pub(crate) fn powershell_args<'a>(&self, encoded: &'a str) -> Vec<&'a str> {
-        let flags: &[&str] = if self.transport.options().non_interactive_powershell {
+        let flags: &[&str] = if self.non_interactive_powershell() {
             &NON_INTERACTIVE_FLAGS
         } else {
             &[]
         };
         [flags, &["-EncodedCommand", encoded]].concat()
+    }
+
+    /// The `powershell.exe` arguments for a script streamed over stdin
+    /// (`-Command -`), honouring [`Self::non_interactive_powershell`].
+    pub(crate) fn powershell_stdin_args(&self) -> Vec<&'static str> {
+        if self.non_interactive_powershell() {
+            let [no_profile, non_interactive] = NON_INTERACTIVE_FLAGS;
+            vec![no_profile, non_interactive, "-Command", "-"]
+        } else {
+            vec!["-Command", "-"]
+        }
+    }
+
+    /// Send one stdin chunk to a running command under `resource_uri`.
+    pub(crate) async fn send_input_with_uri(
+        &self,
+        host: &str,
+        shell_id: &str,
+        command_id: &str,
+        data: &[u8],
+        end_of_stream: bool,
+        resource_uri: &str,
+    ) -> Result<(), WinrmError> {
+        let config = self.transport.config();
+        let envelope = soap::send_input_request_with_uri(
+            &self.transport.endpoint(host),
+            shell_id,
+            command_id,
+            data,
+            end_of_stream,
+            config.operation_timeout_secs,
+            config.max_envelope_size,
+            resource_uri,
+        );
+        self.send_soap_raw(host, envelope).await?;
+        Ok(())
+    }
+
+    /// Stream a PowerShell script to a running `-Command -` process over stdin.
+    ///
+    /// Chunks UTF-8 on scalar boundaries to stay within `max_envelope_size`,
+    /// appends a blank line (`\r\n\r\n`) at EOF so Windows PowerShell executes
+    /// trailing multi-line blocks (`if`/`function`/`try`) before exiting, and
+    /// sets `End="true"` on the final chunk. If a `Send` receives a SOAP fault
+    /// because the script exited early, drains `Receive` within a short budget:
+    /// if the command finishes (`done == true`), returns all collected polls so
+    /// the caller receives its real stdout, stderr, and exit code; otherwise
+    /// returns the original `Send` fault without hanging.
+    pub(crate) async fn send_script_stdin(
+        &self,
+        host: &str,
+        shell_id: &str,
+        command_id: &str,
+        resource_uri: &str,
+        script: &str,
+    ) -> Result<Vec<soap::ReceiveOutput>, WinrmError> {
+        let trailing: &[u8] = if script.ends_with("\r\n\r\n") || script.ends_with("\n\n") {
+            b""
+        } else if script.ends_with('\n') {
+            b"\r\n"
+        } else {
+            b"\r\n\r\n"
+        };
+        // Reserve 4 bytes so appending the trailing blank line always fits.
+        let max_chunk = send_stdin_chunk_size(self.config().max_envelope_size)
+            .saturating_sub(4)
+            .max(1);
+        let mut remaining = script;
+        let mut tail_buf = Vec::new();
+        loop {
+            let (piece, rest) = split_utf8_chunk(remaining, max_chunk);
+            let is_last = rest.is_empty();
+            let payload: &[u8] = if is_last && !trailing.is_empty() {
+                tail_buf.clear();
+                tail_buf.extend_from_slice(piece.as_bytes());
+                tail_buf.extend_from_slice(trailing);
+                &tail_buf
+            } else {
+                piece.as_bytes()
+            };
+            let sent = self
+                .send_input_with_uri(host, shell_id, command_id, payload, is_last, resource_uri)
+                .await;
+            if let Err(err) = sent {
+                if matches!(err, WinrmError::Soap(crate::error::SoapError::Fault { .. }))
+                    && let Some(polls) = self
+                        .drain_early_exit(host, shell_id, command_id, resource_uri)
+                        .await
+                {
+                    return Ok(polls);
+                }
+                return Err(err);
+            }
+            if is_last {
+                return Ok(Vec::new());
+            }
+            remaining = rest;
+        }
+    }
+
+    /// Bounded `Receive` drain used when a `Send` fails with a SOAP fault:
+    /// returns `Some(polls)` only if the command reaches `Done` within the
+    /// short probe budget (meaning it really exited early).
+    pub(crate) async fn drain_early_exit(
+        &self,
+        host: &str,
+        shell_id: &str,
+        command_id: &str,
+        resource_uri: &str,
+    ) -> Option<Vec<soap::ReceiveOutput>> {
+        let budget = self.cleanup_budget().min(Duration::from_secs(2));
+        let deadline = Instant::now().checked_add(budget);
+        let mut polls = Vec::new();
+        let mut pacer = PollPacer::default();
+        loop {
+            let remaining = match deadline {
+                Some(at) => at.checked_duration_since(Instant::now())?,
+                None => budget,
+            };
+            if remaining.is_zero() {
+                return None;
+            }
+            let polled_at = Instant::now();
+            let poll = bounded(
+                remaining,
+                self.receive_output_raw_with_uri(host, shell_id, command_id, resource_uri),
+            )
+            .await
+            .ok()?;
+            let progressed = !poll.stdout.is_empty() || !poll.stderr.is_empty() || poll.done;
+            let done = poll.done;
+            polls.push(poll);
+            if done {
+                return Some(polls);
+            }
+            if let Some(d) = pacer.delay_after(polled_at.elapsed(), progressed) {
+                let rem = deadline.and_then(|at| at.checked_duration_since(Instant::now()))?;
+                if d >= rem {
+                    return None;
+                }
+                tokio::time::sleep(d).await;
+            }
+        }
     }
 
     /// Run a command on a remote host, collecting all output.
@@ -711,6 +867,21 @@ impl WinrmClient {
         stop: impl Future<Output = WinrmError>,
         stoppable: bool,
     ) -> Result<CommandOutput, WinrmError> {
+        self.run_command_core_until(host, command, args, None, stop, stoppable)
+            .await
+    }
+
+    /// Shell lifecycle shared by `run_command*` and stdin-streamed
+    /// `run_powershell*` calls.
+    async fn run_command_core_until(
+        &self,
+        host: &str,
+        command: &str,
+        args: &[&str],
+        stdin_script: Option<&str>,
+        stop: impl Future<Output = WinrmError>,
+        stoppable: bool,
+    ) -> Result<CommandOutput, WinrmError> {
         let budget = stoppable.then(|| self.cleanup_budget());
         let mut stop = pin!(stop);
 
@@ -742,7 +913,14 @@ impl WinrmClient {
 
         let mut command_id = None;
         let polled = {
-            let run = self.run_in_shell(host, &shell_id, command, args, &mut command_id);
+            let run = self.run_in_shell(
+                host,
+                &shell_id,
+                command,
+                args,
+                stdin_script,
+                &mut command_id,
+            );
             tokio::select! {
                 biased;
                 result = run => Ok(result),
@@ -807,12 +985,40 @@ impl WinrmClient {
         shell_id: &str,
         command: &str,
         args: &[&str],
+        stdin_script: Option<&str>,
         started: &mut Option<String>,
     ) -> Result<CommandOutput, WinrmError> {
         let command_id = self.execute_command(host, shell_id, command, args).await?;
         debug!(command_id = ?command_id, "WinRM command started");
         let command_id: &str = started.insert(command_id);
 
+        let early_polls = match stdin_script {
+            Some(script) => {
+                self.send_script_stdin(
+                    host,
+                    shell_id,
+                    command_id,
+                    soap::namespaces::RESOURCE_URI_CMD,
+                    script,
+                )
+                .await?
+            }
+            None => Vec::new(),
+        };
+
+        self.collect_command_output(host, shell_id, command_id, early_polls)
+            .await
+    }
+
+    /// Poll `command_id` until `Done`, accumulating stdout, CLIXML-decoded
+    /// stderr, and enforcing `max_output_bytes`.
+    async fn collect_command_output(
+        &self,
+        host: &str,
+        shell_id: &str,
+        command_id: &str,
+        early_polls: Vec<soap::ReceiveOutput>,
+    ) -> Result<CommandOutput, WinrmError> {
         let max_output = self.transport.config().max_output_bytes;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -821,12 +1027,16 @@ impl WinrmClient {
         // in the decoder.
         let mut received = 0usize;
         let mut exit_code: Option<i32> = None;
+        let mut prefetched = early_polls.into_iter();
 
         let mut pacer = PollPacer::default();
 
         loop {
             let polled_at = tokio::time::Instant::now();
-            let output = self.receive_output_raw(host, shell_id, command_id).await?;
+            let output = match prefetched.next() {
+                Some(poll) => poll,
+                None => self.receive_output_raw(host, shell_id, command_id).await?,
+            };
             // An exit code without the Done state is not progress: only Done
             // ends the loop, so a server answering that at once is paced.
             let progressed = !output.stdout.is_empty() || !output.stderr.is_empty() || output.done;
@@ -876,9 +1086,11 @@ impl WinrmClient {
 
     /// Run a PowerShell script on a remote host.
     ///
-    /// The script is encoded as UTF-16LE base64 and executed via
-    /// `powershell.exe -EncodedCommand`, which avoids quoting and escaping
-    /// issues. Internally delegates to [`run_command`](Self::run_command).
+    /// Short scripts are encoded as UTF-16LE base64 and executed via
+    /// `powershell.exe -EncodedCommand`; scripts whose encoded command line
+    /// would exceed 8,100 characters automatically switch to
+    /// `powershell.exe -Command -` with UTF-8 streamed over stdin (see
+    /// `# Large scripts` below).
     ///
     /// PowerShell starts by its full path,
     /// `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, so a
@@ -894,9 +1106,11 @@ impl WinrmClient {
     /// (which also deletes the shell on expiry) or stop it from elsewhere
     /// with [`run_powershell_with_cancel`](Self::run_powershell_with_cancel).
     ///
-    /// The script is the `-EncodedCommand` argument of `powershell.exe`: hosts
-    /// that audit process command lines (event 4688, Sysmon event 1) or log
-    /// script blocks (event 4104) record its text. Do not embed secrets in it.
+    /// Short scripts travel in the `-EncodedCommand` argument of
+    /// `powershell.exe`: hosts that audit process command lines (event 4688,
+    /// Sysmon event 1) or log script blocks (event 4104) record their text
+    /// (and event 4104 logs stdin-streamed script blocks too). Do not embed
+    /// secrets in scripts sent to such hosts.
     ///
     /// PowerShell starts with `-NoProfile -NonInteractive` (the default since
     /// 2.0): the host's profile scripts do not run and a prompt fails at once.
@@ -908,15 +1122,16 @@ impl WinrmClient {
     /// [`download_file`](crate::WinrmClient::download_file) always use the
     /// flags.
     ///
-    /// # Script size limit
+    /// # Large scripts
     ///
-    /// Because WinRS executes the command through `cmd.exe /C`, the full command
-    /// line is subject to Windows `cmd.exe`'s 8,191-character cap. After the
-    /// `powershell.exe` path, flags, and UTF-16LE + base64 expansion of
-    /// `-EncodedCommand` (~2.67× for ASCII), scripts longer than roughly 3,000
-    /// ASCII characters will fail on the host. For larger scripts, upload a
-    /// `.ps1` file with [`upload_file`](crate::WinrmClient::upload_file) and
-    /// invoke it, or stream input through a [`Shell`].
+    /// Scripts whose full `powershell.exe ... -EncodedCommand <b64>` command
+    /// line fits within Windows `cmd.exe`'s safe command-line budget (8,100
+    /// characters, roughly 3,000 ASCII characters of script) run via
+    /// `-EncodedCommand`. Larger scripts automatically switch to
+    /// `powershell.exe ... -Command -` and stream the UTF-8 script over stdin
+    /// (chunked to fit [`WinrmConfig::max_envelope_size`]), relying on the
+    /// shell's `WINRS_CODEPAGE` (default `65001` = UTF-8). Exit code, stdout,
+    /// and CLIXML stderr decoding work identically on both paths.
     ///
     /// # Errors
     ///
@@ -933,28 +1148,35 @@ impl WinrmClient {
         host: &str,
         script: &str,
     ) -> Result<CommandOutput, WinrmError> {
-        let encoded = encode_powershell_command(script);
-        self.run_command(
-            host,
-            crate::command::POWERSHELL_EXE,
-            &self.powershell_args(&encoded),
-        )
-        .await
+        if encoded_powershell_fits(script, self.non_interactive_powershell()) {
+            let encoded = encode_powershell_command(script);
+            self.run_command(host, POWERSHELL_EXE, &self.powershell_args(&encoded))
+                .await
+        } else {
+            let args = self.powershell_stdin_args();
+            self.run_command_core_until(
+                host,
+                POWERSHELL_EXE,
+                &args,
+                Some(script),
+                std::future::pending(),
+                false,
+            )
+            .await
+        }
     }
 
     /// Run a PowerShell script with a total time limit.
     ///
-    /// Like [`run_powershell`](Self::run_powershell), but the whole call must
-    /// finish within `timeout`. It starts PowerShell by the same full path
+    /// Like [`run_powershell`](Self::run_powershell), including automatic
+    /// stdin streaming for scripts that exceed the `cmd.exe` command-line
+    /// budget, but the whole call must finish within `timeout`. It starts
+    /// PowerShell by the same full path
     /// (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, never
     /// the 32-bit one); see
     /// [`run_command_with_timeout`](Self::run_command_with_timeout) for what
     /// happens on expiry (terminate signal, shell deleted,
     /// [`WinrmError::Timeout`] with `timeout` rounded up to whole seconds).
-    ///
-    /// Subject to the same `cmd.exe` 8,191-character command-line cap (~3,000
-    /// ASCII characters after UTF-16LE + base64 encoding) as
-    /// [`run_powershell`](Self::run_powershell).
     ///
     /// # Example
     /// ```rust,no_run
@@ -990,14 +1212,27 @@ impl WinrmClient {
         script: &str,
         timeout: Duration,
     ) -> Result<CommandOutput, WinrmError> {
-        let encoded = encode_powershell_command(script);
-        self.run_command_with_timeout(
-            host,
-            crate::command::POWERSHELL_EXE,
-            &self.powershell_args(&encoded),
-            timeout,
-        )
-        .await
+        if encoded_powershell_fits(script, self.non_interactive_powershell()) {
+            let encoded = encode_powershell_command(script);
+            self.run_command_with_timeout(
+                host,
+                POWERSHELL_EXE,
+                &self.powershell_args(&encoded),
+                timeout,
+            )
+            .await
+        } else {
+            let args = self.powershell_stdin_args();
+            self.run_command_core_until(
+                host,
+                POWERSHELL_EXE,
+                &args,
+                Some(script),
+                deadline_stop(timeout),
+                true,
+            )
+            .await
+        }
     }
 
     /// Execute a command with cancellation support.
@@ -1055,11 +1290,8 @@ impl WinrmClient {
     ///
     /// It starts PowerShell by the same full path as `run_powershell`
     /// (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, never
-    /// the 32-bit one).
-    ///
-    /// Subject to the same `cmd.exe` 8,191-character command-line cap (~3,000
-    /// ASCII characters after UTF-16LE + base64 encoding) as
-    /// [`run_powershell`](Self::run_powershell).
+    /// the 32-bit one), and automatically switches to `-Command -` over stdin
+    /// for scripts that exceed the `cmd.exe` command-line budget.
     ///
     /// # Errors
     ///
@@ -1076,14 +1308,30 @@ impl WinrmClient {
         script: &str,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<CommandOutput, WinrmError> {
-        let encoded = encode_powershell_command(script);
-        self.run_command_with_cancel(
-            host,
-            crate::command::POWERSHELL_EXE,
-            &self.powershell_args(&encoded),
-            cancel,
-        )
-        .await
+        if encoded_powershell_fits(script, self.non_interactive_powershell()) {
+            let encoded = encode_powershell_command(script);
+            self.run_command_with_cancel(
+                host,
+                POWERSHELL_EXE,
+                &self.powershell_args(&encoded),
+                cancel,
+            )
+            .await
+        } else {
+            if cancel.is_cancelled() {
+                return Err(WinrmError::Cancelled);
+            }
+            let args = self.powershell_stdin_args();
+            self.run_command_core_until(
+                host,
+                POWERSHELL_EXE,
+                &args,
+                Some(script),
+                cancelled(cancel),
+                true,
+            )
+            .await
+        }
     }
 
     /// Execute a WQL query against WMI via WS-Enumeration.

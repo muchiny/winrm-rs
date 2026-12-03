@@ -129,6 +129,11 @@ impl<'a> Shell<'a> {
         }
     }
 
+    /// The host this shell talks to.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
     /// The resource URI this shell was created with.
     #[must_use]
     pub fn resource_uri(&self) -> &str {
@@ -172,6 +177,17 @@ impl<'a> Shell<'a> {
         command: &str,
         args: &[&str],
     ) -> Result<CommandOutput, WinrmError> {
+        self.run_command_core(command, args, None).await
+    }
+
+    /// Shared implementation for [`Self::run_command`] and stdin-streamed
+    /// [`Self::run_powershell`].
+    async fn run_command_core(
+        &self,
+        command: &str,
+        args: &[&str],
+        stdin_script: Option<&str>,
+    ) -> Result<CommandOutput, WinrmError> {
         let command_id = self
             .client
             .execute_command_with_uri(
@@ -188,9 +204,25 @@ impl<'a> Shell<'a> {
         let timeout_duration = Duration::from_secs(deadline_secs);
         let max_output = self.client.config().max_output_bytes;
 
-        let result =
-            tokio::time::timeout(timeout_duration, self.poll_command(&command_id, max_output))
-                .await;
+        let result = tokio::time::timeout(timeout_duration, async {
+            let early_polls = match stdin_script {
+                Some(script) => {
+                    self.client
+                        .send_script_stdin(
+                            &self.host,
+                            &self.shell_id,
+                            &command_id,
+                            &self.resource_uri,
+                            script,
+                        )
+                        .await?
+                }
+                None => Vec::new(),
+            };
+            self.poll_command(&command_id, max_output, early_polls)
+                .await
+        })
+        .await;
 
         // The terminate runs outside the timed future, so a deadline that
         // passes during it cannot discard the output of a finished command.
@@ -206,7 +238,7 @@ impl<'a> Shell<'a> {
                     limit: cap,
                 })
             }
-            // A failed Receive says nothing about the command: no signal.
+            // A failed Receive or Send says nothing about the command: no signal.
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 self.terminate_best_effort(&command_id).await;
@@ -221,6 +253,7 @@ impl<'a> Shell<'a> {
         &self,
         command_id: &str,
         max_output: Option<usize>,
+        early_polls: Vec<ReceiveOutput>,
     ) -> Result<Polled, WinrmError> {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -229,20 +262,25 @@ impl<'a> Shell<'a> {
         // buffered in the decoder.
         let mut received = 0usize;
         let mut exit_code: Option<i32> = None;
+        let mut prefetched = early_polls.into_iter();
 
         let mut pacer = PollPacer::default();
 
         loop {
             let polled_at = tokio::time::Instant::now();
-            let output: ReceiveOutput = self
-                .client
-                .receive_output_raw_with_uri(
-                    &self.host,
-                    &self.shell_id,
-                    command_id,
-                    &self.resource_uri,
-                )
-                .await?;
+            let output: ReceiveOutput = match prefetched.next() {
+                Some(poll) => poll,
+                None => {
+                    self.client
+                        .receive_output_raw_with_uri(
+                            &self.host,
+                            &self.shell_id,
+                            command_id,
+                            &self.resource_uri,
+                        )
+                        .await?
+                }
+            };
             // An exit code without the Done state is not progress: only Done
             // ends the loop, so a server answering that at once is paced.
             let progressed = !output.stdout.is_empty() || !output.stderr.is_empty() || output.done;
@@ -334,8 +372,11 @@ impl<'a> Shell<'a> {
 
     /// Execute a PowerShell script in this shell.
     ///
-    /// The script is encoded as UTF-16LE base64 and executed via
-    /// `powershell.exe -EncodedCommand`.
+    /// Short scripts are encoded as UTF-16LE base64 and executed via
+    /// `powershell.exe -EncodedCommand`; scripts whose encoded command line
+    /// would exceed 8,100 characters automatically switch to
+    /// `powershell.exe -Command -` with UTF-8 streamed over stdin (see
+    /// `# Large scripts` below).
     ///
     /// PowerShell starts by its full path,
     /// `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`, so a
@@ -345,9 +386,11 @@ impl<'a> Shell<'a> {
     /// `%SystemRoot%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe`
     /// through [`run_command`](Self::run_command).
     ///
-    /// The script is the `-EncodedCommand` argument of `powershell.exe`: hosts
-    /// that audit process command lines (event 4688, Sysmon event 1) or log
-    /// script blocks (event 4104) record its text. Do not embed secrets in it.
+    /// Short scripts travel in the `-EncodedCommand` argument of
+    /// `powershell.exe`: hosts that audit process command lines (event 4688,
+    /// Sysmon event 1) or log script blocks (event 4104) record their text
+    /// (and event 4104 logs stdin-streamed script blocks too). Do not embed
+    /// secrets in scripts sent to such hosts.
     ///
     /// PowerShell starts with `-NoProfile -NonInteractive` (the default since
     /// 2.0): the host's profile scripts do not run and a prompt fails at once.
@@ -359,16 +402,16 @@ impl<'a> Shell<'a> {
     /// [`download_file`](crate::WinrmClient::download_file) always use the
     /// flags.
     ///
-    /// # Script size limit
+    /// # Large scripts
     ///
-    /// Because WinRS executes the command through `cmd.exe /C`, the full command
-    /// line is subject to Windows `cmd.exe`'s 8,191-character cap. After the
-    /// `powershell.exe` path, flags, and UTF-16LE + base64 expansion of
-    /// `-EncodedCommand` (~2.67× for ASCII), scripts longer than roughly 3,000
-    /// ASCII characters will fail on the host. For larger scripts, upload a
-    /// `.ps1` file with [`WinrmClient::upload_file`](crate::WinrmClient::upload_file)
-    /// and invoke it, or pass input through [`start_command`](Self::start_command)
-    /// and [`send_input`](Self::send_input).
+    /// Scripts whose full `powershell.exe ... -EncodedCommand <b64>` command
+    /// line fits within Windows `cmd.exe`'s safe command-line budget (8,100
+    /// characters, roughly 3,000 ASCII characters of script) run via
+    /// `-EncodedCommand`. Larger scripts automatically switch to
+    /// `powershell.exe ... -Command -` and stream the UTF-8 script over stdin
+    /// (chunked to fit [`WinrmConfig::max_envelope_size`](crate::WinrmConfig::max_envelope_size)),
+    /// relying on the shell's `WINRS_CODEPAGE` (default `65001` = UTF-8). Exit
+    /// code, stdout, and CLIXML stderr decoding work identically on both paths.
     ///
     /// # Errors
     ///
@@ -376,24 +419,29 @@ impl<'a> Shell<'a> {
     /// not an error of the call: PowerShell reports it on stderr and in the
     /// exit code of the [`CommandOutput`].
     pub async fn run_powershell(&self, script: &str) -> Result<CommandOutput, WinrmError> {
-        let encoded = crate::command::encode_powershell_command(script);
-        self.run_command(
-            crate::command::POWERSHELL_EXE,
-            &self.client.powershell_args(&encoded),
-        )
-        .await
+        if crate::command::encoded_powershell_fits(script, self.client.non_interactive_powershell())
+        {
+            let encoded = crate::command::encode_powershell_command(script);
+            self.run_command(
+                crate::command::POWERSHELL_EXE,
+                &self.client.powershell_args(&encoded),
+            )
+            .await
+        } else {
+            let args = self.client.powershell_stdin_args();
+            self.run_command_core(crate::command::POWERSHELL_EXE, &args, Some(script))
+                .await
+        }
     }
 
     /// Execute a PowerShell script with cancellation support.
     ///
-    /// Like [`run_powershell`](Self::run_powershell), but can be cancelled via a
+    /// Like [`run_powershell`](Self::run_powershell), including automatic
+    /// stdin streaming for scripts that exceed the `cmd.exe` command-line
+    /// budget, but can be cancelled via a
     /// [`CancellationToken`](crate::CancellationToken). It starts PowerShell by
     /// the same full path as [`run_powershell`](Self::run_powershell) (never
     /// the 32-bit one).
-    ///
-    /// Subject to the same `cmd.exe` 8,191-character command-line cap (~3,000
-    /// ASCII characters after UTF-16LE + base64 encoding) as
-    /// [`run_powershell`](Self::run_powershell).
     ///
     /// # Errors
     ///
@@ -404,13 +452,13 @@ impl<'a> Shell<'a> {
         script: &str,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<CommandOutput, WinrmError> {
-        let encoded = crate::command::encode_powershell_command(script);
-        self.run_command_with_cancel(
-            crate::command::POWERSHELL_EXE,
-            &self.client.powershell_args(&encoded),
-            cancel,
-        )
-        .await
+        if cancel.is_cancelled() {
+            return Err(WinrmError::Cancelled);
+        }
+        tokio::select! {
+            result = self.run_powershell(script) => result,
+            () = cancel.cancelled() => Err(WinrmError::Cancelled),
+        }
     }
 
     /// Send input data (stdin) to a running command.
@@ -445,16 +493,17 @@ impl<'a> Shell<'a> {
                 &self.resource_uri,
             )
         } else {
-            soap::send_input_request_with_uri(
-                &endpoint,
-                &self.shell_id,
-                command_id,
-                data,
-                end_of_stream,
-                config.operation_timeout_secs,
-                config.max_envelope_size,
-                &self.resource_uri,
-            )
+            return self
+                .client
+                .send_input_with_uri(
+                    &self.host,
+                    &self.shell_id,
+                    command_id,
+                    data,
+                    end_of_stream,
+                    &self.resource_uri,
+                )
+                .await;
         };
         self.client.send_soap_raw(&self.host, envelope).await?;
         Ok(())

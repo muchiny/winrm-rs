@@ -2100,24 +2100,34 @@ async fn upload_file_success_with_wiremock() {
 
     // Shell create
     Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>UL-SHELL</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
     // Command execute
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>UL-CMD</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    // Send input
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
         .mount(&server)
         .await;
 
     // Receive
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
                     <rsp:CommandState CommandId="UL-CMD" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
@@ -2125,7 +2135,6 @@ async fn upload_file_success_with_wiremock() {
                     </rsp:CommandState>
                 </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
@@ -2158,22 +2167,31 @@ async fn upload_file_chunk_failure() {
     std::fs::write(&local_file, b"test data").unwrap();
 
     Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>ULF-SHELL</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>ULF-CMD</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
                     <rsp:Stream Name="stderr" CommandId="ULF-CMD">YWNjZXNzIGRlbmllZA==</rsp:Stream>
@@ -2182,7 +2200,6 @@ async fn upload_file_chunk_failure() {
                     </rsp:CommandState>
                 </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
@@ -2272,22 +2289,31 @@ async fn upload_file_multi_chunk() {
     std::fs::write(&local_file, b"tiny").unwrap();
 
     Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>MC-SHELL</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>MC-CMD</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
                     <rsp:CommandState CommandId="MC-CMD" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
@@ -2295,7 +2321,6 @@ async fn upload_file_multi_chunk() {
                     </rsp:CommandState>
                 </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
@@ -2533,29 +2558,33 @@ async fn upload_file_multi_chunk_with_append() {
     let dir = unique_temp_path("winrm-rs-test-upload-multi-chunk");
     std::fs::create_dir_all(&dir).unwrap();
     let local_file = dir.join("multi.bin");
-    // 4001 bytes = 3 chunks: a chunk holds at most 2000 bytes, and a little
-    // less under the default policy, whose check takes room in the script.
-    let data = vec![0xABu8; 4001];
+    // 150 KiB -> 3 streaming Send chunks (64 KiB + 64 KiB + 22 KiB) inside one Command.
+    let data = vec![0xABu8; 150 * 1024];
     std::fs::write(&local_file, &data).unwrap();
 
-    // Create shell
     Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>MCH-SHELL</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
-
-    // Chunk 1: execute + receive + signal
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>MCH-CMD1</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
                     <rsp:CommandState CommandId="MCH-CMD1" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
@@ -2563,65 +2592,8 @@ async fn upload_file_multi_chunk_with_append() {
                     </rsp:CommandState>
                 </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
-        )
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-
-    // Chunk 2: execute + receive + signal
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(
-            r"<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>MCH-CMD2</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
-        ))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(
-            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
-                    <rsp:CommandState CommandId="MCH-CMD2" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
-                        <rsp:ExitCode>0</rsp:ExitCode>
-                    </rsp:CommandState>
-                </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
-        ))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
-        )
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-
-    // Chunk 3: execute + receive + signal
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(
-            r"<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>MCH-CMD3</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
-        ))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(
-            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
-                    <rsp:CommandState CommandId="MCH-CMD3" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
-                        <rsp:ExitCode>0</rsp:ExitCode>
-                    </rsp:CommandState>
-                </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
-        ))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-
-    // Catch-all for signal/delete
     Mock::given(method("POST"))
         .respond_with(
             ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
@@ -2634,7 +2606,10 @@ async fn upload_file_multi_chunk_with_append() {
         .upload_file("127.0.0.1", &local_file, "C:\\remote\\multi.bin")
         .await;
     assert!(result.is_ok(), "multi-chunk upload failed: {result:?}");
-    assert_eq!(result.unwrap(), 4001);
+    assert_eq!(result.unwrap(), 150 * 1024);
+    let bodies = received_bodies(&server).await;
+    assert_eq!(count_containing(&bodies, "windows/shell/Command"), 1);
+    assert_eq!(count_containing(&bodies, "windows/shell/Send"), 3);
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2993,22 +2968,31 @@ async fn upload_first_chunk_uses_write_all_bytes() {
     std::fs::write(&local_file, b"test-data").unwrap();
 
     Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>WB-SHELL</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>WB-CMD</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
                     <rsp:CommandState CommandId="WB-CMD" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
@@ -3016,7 +3000,6 @@ async fn upload_first_chunk_uses_write_all_bytes() {
                     </rsp:CommandState>
                 </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
@@ -3035,16 +3018,23 @@ async fn upload_first_chunk_uses_write_all_bytes() {
 
     let bodies = received_bodies(&server).await;
     let scripts = powershell_scripts(&bodies);
-    let found_write_all_bytes = scripts.iter().any(|s| s.contains("WriteAllBytes"));
-    let found_append = scripts.iter().any(|s| s.contains("Append"));
-
+    assert_eq!(scripts.len(), 1);
     assert!(
-        found_write_all_bytes,
-        "first chunk must use WriteAllBytes for new file creation"
+        scripts[0].contains("[IO.File]::Open($tmp, [IO.FileMode]::CreateNew"),
+        "streaming upload must stage into a unique CreateNew temp file: {}",
+        scripts[0]
     );
     assert!(
-        !found_append,
-        "single-chunk upload must NOT use Append (that's for subsequent chunks)"
+        scripts[0].contains("[IO.File]::Replace($tmp, $p, [NullString]::Value, $true)"),
+        "streaming upload must atomically replace existing targets: {}",
+        scripts[0]
+    );
+    let sends = extract_send_payloads(&bodies);
+    assert_eq!(sends.len(), 1);
+    assert!(sends[0].1);
+    assert_eq!(
+        sends[0].0,
+        format!("{}\n:END\n", B64.encode(b"test-data")).into_bytes()
     );
 
     std::fs::remove_dir_all(&dir).ok();
@@ -3061,22 +3051,31 @@ async fn upload_file_launches_powershell_by_full_path() {
     std::fs::write(&local_file, b"test-data").unwrap();
 
     Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>WB-SHELL</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r"<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>WB-CMD</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
             r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
                     <rsp:CommandState CommandId="WB-CMD" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
@@ -3084,7 +3083,6 @@ async fn upload_file_launches_powershell_by_full_path() {
                     </rsp:CommandState>
                 </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
         ))
-        .up_to_n_times(1)
         .mount(&server)
         .await;
 
@@ -3805,11 +3803,26 @@ async fn upload_file_of_an_empty_file_truncates_the_remote_file() {
         scripts[0]
     );
     assert!(
-        scripts[0].contains("WriteAllBytes($p, [Convert]::FromBase64String(''))"),
+        scripts[0].contains("[IO.File]::Open($tmp, [IO.FileMode]::CreateNew"),
         "{}",
         scripts[0]
     );
-    assert!(!scripts[0].contains("Append"), "{}", scripts[0]);
+    assert!(
+        scripts[0].contains("[IO.File]::Replace($tmp, $p, [NullString]::Value, $true)"),
+        "{}",
+        scripts[0]
+    );
+    let sends: Vec<&String> = bodies
+        .iter()
+        .filter(|b| b.contains("windows/shell/Send"))
+        .collect();
+    assert_eq!(sends.len(), 1, "{bodies:?}");
+    let sentinel_b64 = B64.encode(b":END\n");
+    assert!(
+        sends[0].contains(&format!(r#"End="true">{sentinel_b64}</rsp:Stream>"#)),
+        "{}",
+        sends[0]
+    );
     assert_eq!(
         count_containing(&bodies, "transfer/Delete"),
         1,
@@ -3916,6 +3929,11 @@ async fn upload_file_deletes_the_shell_when_a_chunk_times_out() {
     mount_ok(&server, SHELL_S1, 1).await;
     mount_ok(&server, COMMAND_C1, 1).await;
     Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_BODY))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
         .and(body_string_contains("windows/shell/Receive"))
         .respond_with(
             ResponseTemplate::new(200)
@@ -3929,11 +3947,16 @@ async fn upload_file_deletes_the_shell_when_a_chunk_times_out() {
     std::fs::write(&local, b"data").unwrap();
 
     let err = client
-        .upload_file("127.0.0.1", &local, "C:\\dest.txt")
+        .upload_file_with_timeout(
+            "127.0.0.1",
+            &local,
+            "C:\\dest.txt",
+            std::time::Duration::from_secs(1),
+        )
         .await
         .unwrap_err();
 
-    assert!(matches!(err, WinrmError::Timeout(2)), "{err:?}");
+    assert!(matches!(err, WinrmError::Timeout(1)), "{err:?}");
     let bodies = received_bodies(&server).await;
     assert_eq!(
         count_containing(&bodies, "transfer/Delete"),
@@ -5126,5 +5149,271 @@ async fn run_in_shell_output_limit_bounds_hanging_terminate() {
         started.elapsed() < Duration::from_secs(5),
         "terminate should be bounded by cleanup_budget (1 s), took {:?}",
         started.elapsed()
+    );
+}
+
+// --- Large PowerShell scripts via stdin (-Command -) ---
+
+/// Extract decoded stdin payloads and `End="true"` flags from all SOAP `Send`
+/// envelopes in `bodies`, in order.
+fn extract_send_payloads(bodies: &[String]) -> Vec<(Vec<u8>, bool)> {
+    bodies
+        .iter()
+        .filter(|b| b.contains("windows/shell/Send"))
+        .map(|b| {
+            let after_stream = b
+                .split_once(r#"<rsp:Stream Name="stdin""#)
+                .expect("stdin stream")
+                .1;
+            let (attrs, rest) = after_stream.split_once('>').expect("stream open tag");
+            let end = attrs.contains(r#"End="true""#);
+            let b64 = rest.split_once("</rsp:Stream>").expect("stream close").0;
+            (B64.decode(b64).expect("valid stream base64"), end)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn run_powershell_switches_to_stdin_for_20kib_script_and_decodes_clixml() {
+    for non_interactive in [true, false] {
+        let server = MockServer::start().await;
+        let client = client_with_non_interactive(server.address().port(), non_interactive);
+        Mock::given(method("POST"))
+            .and(body_string_contains("transfer/Create"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(SHELL_S1))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("windows/shell/Command"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(COMMAND_C1))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("windows/shell/Send"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_BODY))
+            .mount(&server)
+            .await;
+        let clixml = b"#< CLIXML\r\n<Objs><S S=\"Error\">large-err_x000D__x000A_</S></Objs>";
+        Mock::given(method("POST"))
+            .and(body_string_contains("windows/shell/Receive"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(receive_done(
+                b"ok-\xc3\xa9\n",
+                clixml,
+                7,
+            )))
+            .mount(&server)
+            .await;
+        mount_ok(&server, EMPTY_BODY, u64::MAX).await;
+
+        let script = format!("# {}\nWrite-Output 'ok-\u{00e9}'", "p".repeat(20_000));
+        let out = client.run_powershell("127.0.0.1", &script).await.unwrap();
+        assert_eq!(out.exit_code, 7);
+        assert_eq!(out.stdout, "ok-\u{00e9}\n".as_bytes());
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "large-err\r\n");
+
+        let bodies = received_bodies(&server).await;
+        assert_eq!(count_containing(&bodies, FULL_PATH_COMMAND), 1);
+        assert!(has_argument(&bodies, "-Command"));
+        assert!(has_argument(&bodies, "-"));
+        assert!(!has_argument(&bodies, "-EncodedCommand"));
+        for flag in NON_INTERACTIVE_FLAGS {
+            assert_eq!(has_argument(&bodies, flag), non_interactive);
+        }
+
+        let sends = extract_send_payloads(&bodies);
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].1, "final Send must carry End=\"true\"");
+        assert_eq!(sends[0].0, format!("{script}\r\n\r\n").into_bytes());
+    }
+}
+
+#[tokio::test]
+async fn run_powershell_chunks_150kib_unicode_script_across_multiple_sends() {
+    let server = MockServer::start().await;
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SHELL_S1))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(COMMAND_C1))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_BODY))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(receive_done(b"done", b"", 0)))
+        .mount(&server)
+        .await;
+    mount_ok(&server, EMPTY_BODY, u64::MAX).await;
+
+    // 150 KiB of multi-byte UTF-8 (3-byte '€' repeated 50,000 times = 150,000 bytes).
+    let script = format!("# {}\nWrite-Output 'done'\n", "\u{20AC}".repeat(50_000));
+    let out = client.run_powershell("127.0.0.1", &script).await.unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.stdout, b"done");
+
+    let bodies = received_bodies(&server).await;
+    let sends = extract_send_payloads(&bodies);
+    assert!(
+        sends.len() >= 3,
+        "expected >=3 Send chunks, got {}",
+        sends.len()
+    );
+    for (i, (chunk, end)) in sends.iter().enumerate() {
+        assert!(
+            std::str::from_utf8(chunk).is_ok(),
+            "chunk {i} split a UTF-8 codepoint"
+        );
+        assert_eq!(*end, i + 1 == sends.len(), "End flag on chunk {i}");
+    }
+    let reassembled: Vec<u8> = sends.into_iter().flat_map(|(c, _)| c).collect();
+    assert_eq!(reassembled, format!("{script}\r\n").into_bytes());
+}
+
+#[tokio::test]
+async fn run_powershell_large_script_timeout_cancel_and_early_exit() {
+    use std::time::Duration;
+
+    let large = format!("# {}\nWrite-Output 'hi'", "z".repeat(20_000));
+
+    // Pre-cancelled token sends nothing.
+    let server = MockServer::start().await;
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let err = client
+        .run_powershell_with_cancel("127.0.0.1", &large, token)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WinrmError::Cancelled));
+    assert!(received_bodies(&server).await.is_empty());
+
+    // Timeout while streaming Receive terminates and deletes the shell.
+    let slow = MockServer::start().await;
+    let slow_client = WinrmClient::new(basic_config(slow.address().port()), test_creds()).unwrap();
+    Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SHELL_S1))
+        .mount(&slow)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(COMMAND_C1))
+        .mount(&slow)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(EMPTY_BODY))
+        .mount(&slow)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(receive_done(b"", b"", 0))
+                .set_delay(Duration::from_secs(5)),
+        )
+        .mount(&slow)
+        .await;
+    mount_ok(&slow, EMPTY_BODY, u64::MAX).await;
+
+    let err = slow_client
+        .run_powershell_with_timeout("127.0.0.1", &large, Duration::from_millis(120))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WinrmError::Timeout(1)), "{err:?}");
+    let slow_bodies = received_bodies(&slow).await;
+    assert_eq!(count_containing(&slow_bodies, "windows/shell/Signal"), 1);
+    assert_eq!(count_containing(&slow_bodies, "transfer/Delete"), 1);
+
+    // Early process exit during Send: Send gets a SOAP fault, client probes
+    // Receive and still returns the script's real stdout and exit code.
+    let early = MockServer::start().await;
+    let early_client =
+        WinrmClient::new(basic_config(early.address().port()), test_creds()).unwrap();
+    Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SHELL_S1))
+        .mount(&early)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(COMMAND_C1))
+        .mount(&early)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string(soap_fault("w:InvalidOperation", "The pipe has been ended.")),
+        )
+        .mount(&early)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(receive_done(b"early", b"", 42)))
+        .mount(&early)
+        .await;
+    mount_ok(&early, EMPTY_BODY, u64::MAX).await;
+
+    let out = early_client
+        .run_powershell("127.0.0.1", &large)
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, 42);
+    assert_eq!(out.stdout, b"early");
+
+    // Non-exit Send SOAP fault (command still running on Receive): bounded
+    // drain must not hang and must return the original Send SOAP fault.
+    let running = MockServer::start().await;
+    let running_config = WinrmConfig {
+        operation_timeout_secs: 1,
+        ..basic_config(running.address().port())
+    };
+    let running_client = WinrmClient::new(running_config, test_creds()).unwrap();
+    Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SHELL_S1))
+        .mount(&running)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(COMMAND_C1))
+        .mount(&running)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string(soap_fault("w:InvalidOperation", "Send rejected")),
+        )
+        .mount(&running)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stdout" CommandId="C1">cGFydGlhbA==</rsp:Stream>
+                <rsp:CommandState CommandId="C1" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running"/>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
+        ))
+        .mount(&running)
+        .await;
+    mount_ok(&running, EMPTY_BODY, u64::MAX).await;
+
+    let err = running_client
+        .run_powershell("127.0.0.1", &large)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WinrmError::Soap(crate::error::SoapError::Fault { .. })),
+        "expected Send SOAP fault, got {err:?}"
     );
 }

@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `WinrmClient::upload_file_with_timeout`, `WinrmClient::upload_file_with_cancel`,
+  and `WinrmClient::download_file_with_cancel`, with bounded remote shell
+  cleanup on timeout or cancellation.
+- Common trait implementations: `Debug`, `Clone`, `PartialEq`, `Eq` on
+  `ReceiveOutput`; `Clone`, `PartialEq`, `Eq` on `CommandOutput`; `Copy`,
+  `PartialEq`, `Eq` on `AuthMethod`; `Copy`, `Eq` on `EncryptionMode`; `Debug`
+  on `NeedsCredentials` and `Ready`; and redacted `Debug` on `WinrmClient`,
+  `WinrmClientBuilder`, and `Shell`.
+- `#[tracing::instrument]` spans on `upload_file`, `download_file`,
+  `run_command_with_cancel`, and `run_powershell_with_cancel`.
+
+### Changed
+
+- `WinrmClientBuilder`: the seven setters independent of credentials
+  (`before_send`, `before_send_with`, `proxy_session_auth`,
+  `ntlm_workstation`, `non_interactive_powershell`, `log_soap_bodies`,
+  `remote_path_policy`) are now available on `WinrmClientBuilder<S>` before or
+  after `.credentials(...)`.
+- Request inputs containing illegal XML 1.0 control characters
+  (`U+0000..=U+0008`, `U+000B`, `U+000C`, `U+000E..=U+001F`, `U+FFFE`,
+  `U+FFFF`) are rejected fail-closed with `WinrmError::Config` at
+  `WinrmClient`/`Shell` entry points; `xml_escape` replaces them with `U+FFFD`
+  as defense in depth.
+- `AuthMethod::CredSsp` without the `credssp` feature and target hosts sharing
+  an `https://` proxy hostname now fail fast with `WinrmError::Config` before
+  acquiring a connection slot or invoking `before_send`.
+
+### Fixed
+
+- **SOAP 1.2 `Create` shell `OptionSet` placement**: `create_shell_request` now
+  places `<wsman:OptionSet>` (`WINRS_NOPROFILE`, `WINRS_CODEPAGE`) inside
+  `<s:Header>` instead of as a direct child of `<s:Envelope>`, matching
+  SOAP 1.2 §5.1, DMTF DSP0226 §6.4, and `create_psrp_shell_request`.
+- **Multi-page WQL on custom namespaces**: `WinrmClient::run_wql` now sends the
+  configured `wql_namespace` `ResourceURI` on `wsen:Pull` requests as well,
+  instead of hardcoding `root/cimv2/*`.
+- **`Shell` custom `ResourceURI` routing and cleanup**: `Shell::run_command`
+  and non-PSRP `Shell::signal_ctrl_c` now forward `&self.resource_uri`;
+  `Shell::send_input` routes to the PSRP send format only when `self.is_psrp()`
+  (preserving `end_of_stream` on non-PSRP shells); `Shell::disconnect`'s
+  fallback `Delete` and `run_in_shell`'s `OutputLimit` terminate are bounded by
+  `cleanup_budget()`.
+- **CredSSP Active Directory domain authentication**:
+  `create_authenticate_message_credssp` now sends the `domain` hashed into
+  `NTOWFv2` in NTLM Type 3 `DomainName` instead of hardcoding an empty wire
+  `DomainName` (local accounts with `domain == ""` still send an empty
+  `DomainName`).
+- **NTLM `MsvAvTargetName` SPN normalization**: NTLM now emits `HTTP/<host>`
+  without `:port` or IPv6 brackets, matching Kerberos and CredSSP.
+- **CredSSP `WWW-Authenticate` parsing**: `extract_credssp_token_str` now
+  parses top-level challenges per RFC 9110 §11.6.1 (handling quoted strings,
+  scheme boundaries, and `1*SP`) instead of substring-matching `"credssp "`.
+- **Documentation, CI, and supply chain**: fixed stale docs in `README.md`,
+  `CONTRIBUTING.md`, `deny.toml`, `src/lib.rs`, `src/config.rs`,
+  `src/error.rs`, and documented `run_powershell*` (8,191-char `cmd.exe` limit)
+  and `upload_file`/`download_file` sizing limits; set
+  `audit-as-crates-io = false` for `winrm-rs` in `supply-chain/config.toml`;
+  added `--features kerberos` to the `msrv` CI job, narrowed `proofs.yml` path
+  triggers with Aeneas caching, cached `cargo-fuzz`, and added `/fuzz` to
+  Dependabot.
+
+### Security
+
+- **NTLM-over-TLS handshake continuity**: `NtlmAuth` now rejects
+  `Connection: close` and body-drain errors on the Type 2 `401`, pins the peer
+  certificate on `CertHandle`, locks `ConnGate` before Type 3 (preventing a
+  silent second TLS connection), verifies the Type 3 response's peer
+  certificate, and preserves `Connection: close` (including on HTTP 500 SOAP
+  faults) so closing connections are not returned to the pool.
+- **Strict ASN.1 DER and CredSSP version validation**: `src/asn1.rs` enforces
+  minimal DER length encodings per ITU-T X.690 §10.1 (with updated Aeneas and
+  Lean 4 proofs in `proofs/`), strict fallible TLV walking, trailing-byte and
+  duplicate-tag rejection, SPNEGO OID/`SEQUENCE` validation, mandatory
+  `TSRequest` `[0] version` with `version >= 6` enforcement, and dedicated
+  `NTSTATUS` decoding for `[4] errorCode` (supporting both signed 4-byte
+  Windows DER and minimal unsigned DER). `fuzz_asn1_cert` now exercises the
+  production `x509-cert` SPKI extractor.
+- **Confinement of `__internal` debug hooks**: `CREDSSP_FIXED_CC`,
+  `CREDSSP_FIXED_RSK`, and `CREDSSP_DEBUG` are now confined to CredSSP only
+  (`debug_assertions`, `credssp`, `__internal`, and an explicit CredSSP flag)
+  and never affect non-CredSSP NTLM handshakes in debug builds.
+
 ## [3.0.0] - 2026-11-15
 
 **This release breaks the API of 2.x.** `WinrmError` says what failed by

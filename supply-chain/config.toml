@@ -23,7 +23,7 @@ url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
 
 [policy.winrm-rs]
-audit-as-crates-io = true
+audit-as-crates-io = false
 
 [[exemptions.aho-corasick]]
 version = "1.1.5"
@@ -800,10 +800,6 @@ criteria = "safe-to-deploy"
 [[exemptions.winnow]]
 version = "1.0.5"
 criteria = "safe-to-run"
-
-[[exemptions.winrm-rs]]
-version = "3.0.0"
-criteria = "safe-to-deploy"
 
 [[exemptions.wiremock]]
 version = "0.6.5"

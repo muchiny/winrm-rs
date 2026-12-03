@@ -89,7 +89,7 @@ scripts/check-package.sh
 
 # Lint the GitHub workflows (any finding fails CI). Without GH_TOKEN the local
 # run skips the audits that query GitHub; CI runs them online.
-uvx zizmor@1.31.1 .
+uvx zizmor@1.32.0 .
 ```
 
 ## Pull Request guidelines
@@ -142,7 +142,7 @@ a production host.
 
 - `cargo vet --locked` is a required check. A bump that brings a crate version nobody has audited fails it, Dependabot's included, because Dependabot cannot certify. On the PR branch, `cargo vet` lists what is missing. Audit it and run `cargo vet certify <crate> <version>`, or record a deliberate, dated decision with `cargo vet add-exemption <crate> <version>`, then commit `supply-chain/`.
 - The audits of six organizations are imported (`[imports]` in `supply-chain/config.toml`): Mozilla, Google, the Bytecode Alliance, Embark Studios, ISRG and Zcash. `supply-chain/imports.lock` is the copy of them that `--locked` checks against. `cargo vet` without `--locked` fetches their current audits, so run it first after a bump: a new version may already be covered. `cargo vet prune` then drops the exemptions that an audit replaces.
-- `.github/workflows/advisories.yml` runs `cargo deny --all-features --locked check advisories` every day. A failure means a new RustSec advisory or a yanked dependency: bump the dependency, or add a `deny.toml` `ignore` entry with a reason and `revue avant AAAA-MM-JJ`. GitHub disables scheduled workflows after 60 days without repository activity; re-enable it from the Actions tab if that happens.
+- `.github/workflows/advisories.yml` runs `cargo deny --all-features --locked check advisories` every day. A failure means a new RustSec advisory or a yanked dependency: bump the dependency, or add a `deny.toml` `ignore` entry with a reason and `review before YYYY-MM-DD`. GitHub disables scheduled workflows after 60 days without repository activity; re-enable it from the Actions tab if that happens.
 
 ## Releasing (maintainers)
 
@@ -151,7 +151,7 @@ a production host.
 3. The Release workflow checks both points, then runs `cargo deny` advisories and `cargo semver-checks`, and packages the crate. It then waits for approval of the `crates-io` environment. Approve only a tag you pushed yourself, after checking that the run's commit is the main commit you tagged. The job then publishes through crates.io Trusted Publishing, with no stored token.
 4. Never run `cargo publish` by hand: releases go through Trusted Publishing only (crates.io enforces this once trusted-publishing-only is enabled for the crate).
 5. Dry run: `gh workflow run release.yml --ref main` runs `verify` and `package` without publishing. A manual run never publishes, even on a tag ref: only a tag push does.
-6. A new advisory on any dependency blocks `verify`, even for an urgent fix. Add a `deny.toml` `ignore` entry with a reason and `revue avant AAAA-MM-JJ` in a PR; never skip the job.
+6. A new advisory on any dependency blocks `verify`, even for an urgent fix. Add a `deny.toml` `ignore` entry with a reason and `review before YYYY-MM-DD` in a PR; never skip the job.
 
 ## Reporting bugs
 

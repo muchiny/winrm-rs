@@ -5,24 +5,40 @@
 //!
 //! # Architecture
 //!
-//! The crate is structured in three layers:
+//! The crate is layered top-down:
 //!
-//! - **[`WinrmClient`]** -- high-level async API that manages shell lifecycle,
-//!   command execution, and output polling. Callers interact exclusively with
-//!   this type and its associated config/credential structs.
+//! - **Public API (`client`, `builder`, `config`, `error`, `request`)** --
+//!   [`WinrmClient`], the typestate [`WinrmClientBuilder`], [`WinrmConfig`],
+//!   [`WinrmCredentials`], structured [`WinrmError`] types, and the
+//!   [`OutgoingRequest`] inspection surface for request hooks.
 //!
-//! - **`soap`** (internal) -- builds WS-Management XML envelopes for Create,
-//!   Execute, Receive, Signal, and Delete operations, and parses the
-//!   corresponding responses. Envelopes are written with `format!` and one
-//!   escaping function; responses are read with `quick-xml`, each element
-//!   taken by its name and its place in the document.
+//! - **Shell, command, and file transfer (`shell`, `command`, `transfer`)** --
+//!   persistent [`Shell`] lifecycle (Create, Execute, Receive, Send, Signal,
+//!   Disconnect, Reconnect, Delete), PowerShell `-EncodedCommand` encoding and
+//!   quoting, WQL enumeration, and base64-chunked file upload/download with
+//!   [`RemotePathPolicy`] enforcement.
 //!
-//! - **`ntlm`** (internal) -- implements the `NTLMv2` challenge/response handshake
-//!   per MS-NLMP and the NTLM message sealing of HTTP traffic. Only `NTLMv2` is
-//!   supported; `NTLMv1` is intentionally excluded.
+//! - **SOAP and CLIXML (`soap`, internal)** -- builds WS-Management XML
+//!   envelopes with one XML escaping function, parses responses with
+//!   `quick-xml` by element name and document position, and decodes PowerShell
+//!   CLIXML stderr streams via [`StderrDecoder`].
 //!
-//! HTTP transport is provided by `reqwest` over `rustls`; the crypto provider
-//! is chosen with [`WinrmClientBuilder::tls_provider`].
+//! - **Transport, TLS, and proxy (`transport`, `tls`, internal)** -- HTTP
+//!   transport over `reqwest` and `rustls` (crypto provider chosen with
+//!   [`WinrmClientBuilder::tls_provider`]), explicit and opt-in environment
+//!   proxy routing, dedicated connection pooling and slot limits, certificate
+//!   pinning and channel-binding capture, and retry of pre-send connect errors.
+//!
+//! - **Authentication (`auth`, internal)** -- per-method transports for Basic,
+//!   `NTLMv2`, Kerberos (feature `kerberos`), TLS client Certificate, and
+//!   `CredSSP` (feature `credssp`, driving raw `tokio-rustls` + OpenSSL inner
+//!   TLS 1.2 outside `reqwest`), plus shared MS-WSMV encrypted framing for
+//!   NTLM and Kerberos message sealing.
+//!
+//! - **Protocol primitives (`ntlm`, `asn1`, internal)** -- pure-Rust `NTLMv2`
+//!   handshake and message sealing per MS-NLMP (`NTLMv1` is intentionally
+//!   excluded) and DER ASN.1 / SPNEGO / `TSRequest` encoding and decoding for
+//!   `CredSSP`.
 //!
 //! # Authentication methods
 //!
@@ -91,8 +107,9 @@
 //! - `info`: no request content.
 //! - `debug`: spans with the host (userinfo replaced by `<redacted>`), shell
 //!   and command ids, `args_len`, `script_len`, `query_len`, the WQL
-//!   namespace, the PSRP `resource_uri`, the `download_file` remote and local
-//!   paths, and the errors of best-effort clean-up requests. Never command
+//!   namespace, the PSRP `resource_uri`, the `upload_file*` and
+//!   `download_file*` remote and local paths, and the errors of best-effort
+//!   clean-up requests. Never command
 //!   text, arguments, scripts or queries. An error message can quote up to
 //!   512 characters of a failed answer (an HTTP error body, a transfer's
 //!   stderr) and up to 2048 characters of a SOAP fault reason.

@@ -89,13 +89,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
-          # The cargo-fuzz install below must run every time: a cached
-          # ~/.cargo/bin would satisfy it and the version pin would prove nothing.
+          # ~/.cargo/bin/cargo-fuzz is cached separately below under its exact
+          # version + rustc key so a bump always triggers a rebuild.
           cache-bin: "false"
+      - name: Cache cargo-fuzz
+        id: cargo-fuzz-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-0.13.2-rustc-1.100.0-${{ runner.os }}
       # NOT `taiki-e/install-action@cargo-fuzz`: that branch is an unmaintained
       # 2024-03 snapshot that resolves, exits in 19ms and installs nothing, and
       # cargo-fuzz is no longer in the action's tool manifest.
       - name: Install cargo-fuzz
+        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         run: cargo +1.100.0 install cargo-fuzz@0.13.2 --locked
 
       - name: Install OpenSSL headers (credssp feature)
@@ -189,10 +196,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
-          # The cargo-fuzz install below must run every time: a cached
-          # ~/.cargo/bin would satisfy it and the version pin would prove nothing.
+          # ~/.cargo/bin/cargo-fuzz is cached separately below under its exact
+          # version + rustc key so a bump always triggers a rebuild.
           cache-bin: "false"
+      - name: Cache cargo-fuzz
+        id: cargo-fuzz-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-0.13.2-rustc-1.100.0-${{ runner.os }}
       - name: Install cargo-fuzz
+        if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         run: cargo +1.100.0 install cargo-fuzz@0.13.2 --locked
 
       - name: Install OpenSSL headers (credssp feature)

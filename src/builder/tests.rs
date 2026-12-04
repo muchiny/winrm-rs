@@ -516,6 +516,7 @@ async fn credential_independent_setters_can_be_called_before_credentials() {
         .non_interactive_powershell(false)
         .log_soap_bodies(true)
         .remote_path_policy(RemotePathPolicy::Any)
+        .max_download_bytes(Some(128 * 1024 * 1024))
         .credentials(creds());
     assert!(builder.log_soap_bodies);
     let client = builder.build().unwrap();
@@ -529,6 +530,7 @@ async fn credential_independent_setters_can_be_called_before_credentials() {
     );
     assert_eq!(client.powershell_args("E"), ["-EncodedCommand", "E"]);
     assert_eq!(client.remote_path_policy, RemotePathPolicy::Any);
+    assert_eq!(client.max_download_bytes, Some(128 * 1024 * 1024));
 }
 
 /// `NeedsCredentials`, `Ready`, and `WinrmClientBuilder<S>` implement `Debug`,
@@ -573,6 +575,7 @@ fn builder_and_typestate_markers_implement_redacted_debug() {
         "{ready_dbg}"
     );
     assert!(ready_dbg.contains("remote_path_policy: Any"), "{ready_dbg}");
+    assert!(ready_dbg.contains("max_download_bytes:"), "{ready_dbg}");
     assert!(ready_dbg.contains("log_soap_bodies: true"), "{ready_dbg}");
     for leaked in [
         "secret-user",

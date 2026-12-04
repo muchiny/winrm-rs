@@ -312,15 +312,19 @@ pub struct WinrmConfig {
     /// reached the call returns [`crate::error::WinrmError::OutputLimit`]:
     /// - [`WinrmClient::run_command`](crate::WinrmClient::run_command),
     ///   [`run_powershell`](crate::WinrmClient::run_powershell) and their
-    ///   `_with_timeout` / `_with_cancel` variants (so `download_file` too)
-    ///   send the command a terminate signal and delete their shell, both
-    ///   best effort;
+    ///   `_with_timeout` / `_with_cancel` variants send the command a terminate
+    ///   signal and delete their shell, both best effort;
     /// - [`Shell::run_command`](crate::Shell::run_command) and
-    ///   [`Shell::run_powershell`](crate::Shell::run_powershell) (so
-    ///   `upload_file` too) send the command a terminate signal (best effort)
-    ///   and keep the shell open;
+    ///   [`Shell::run_powershell`](crate::Shell::run_powershell) send the
+    ///   command a terminate signal (best effort) and keep the shell open;
     /// - [`WinrmClient::run_wql`](crate::WinrmClient::run_wql) stops pulling
     ///   pages (the server keeps the enumeration until it expires).
+    ///
+    /// Streaming file downloads ([`WinrmClient::download_file`](crate::WinrmClient::download_file)
+    /// and its variants) write chunks directly to disk instead of buffering
+    /// stdout in memory, so their raw-file cap is controlled separately by
+    /// [`WinrmClientBuilder::max_download_bytes`](crate::WinrmClientBuilder::max_download_bytes)
+    /// (default 1 GiB) rather than `max_output_bytes`.
     ///
     /// Loops over [`Shell::receive_next`](crate::Shell::receive_next) are
     /// driven by the caller and are not capped: count the bytes yourself.

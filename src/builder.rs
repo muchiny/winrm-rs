@@ -46,6 +46,8 @@ pub struct WinrmClientBuilder<S = NeedsCredentials> {
     options: TransportOptions,
     /// Which `remote_path` forms the transfer methods accept.
     remote_path_policy: RemotePathPolicy,
+    /// Maximum raw bytes accepted by streaming `download_file*` calls.
+    max_download_bytes: Option<u64>,
     /// Log SOAP bodies at `trace` (off by default).
     log_soap_bodies: bool,
     _state: std::marker::PhantomData<S>,
@@ -60,6 +62,7 @@ impl<S> std::fmt::Debug for WinrmClientBuilder<S> {
             before_send,
             options,
             remote_path_policy,
+            max_download_bytes,
             log_soap_bodies,
             _state: _,
         } = self;
@@ -69,6 +72,7 @@ impl<S> std::fmt::Debug for WinrmClientBuilder<S> {
             .field("before_send", &before_send.as_ref().map(|_| "<hook>"))
             .field("options", options)
             .field("remote_path_policy", remote_path_policy)
+            .field("max_download_bytes", max_download_bytes)
             .field("log_soap_bodies", log_soap_bodies)
             .finish()
     }
@@ -449,12 +453,18 @@ impl<S> WinrmClientBuilder<S> {
     ///
     /// - `Signal` carries [`Shell::signal_ctrl_c`](crate::Shell::signal_ctrl_c)
     ///   (the PSRP stop included),
-    ///   [`WinrmClient::signal_terminate`](crate::WinrmClient::signal_terminate)
-    ///   and the terminate [`Shell::run_command`](crate::Shell::run_command)
-    ///   (so `Shell::run_powershell` and `upload_file`) sends when its command
-    ///   finishes, passes `max_output_bytes` or reaches its deadline. Refused,
-    ///   that command keeps running in the shell; the call still returns its
-    ///   own result or error.
+    ///   [`WinrmClient::signal_terminate`](crate::WinrmClient::signal_terminate),
+    ///   the terminate [`Shell::run_command`](crate::Shell::run_command) (so
+    ///   `Shell::run_powershell`) sends when its command finishes, passes
+    ///   `max_output_bytes` or reaches its deadline, and the clean-up
+    ///   terminate of `upload_file*` and `download_file*`. Refused, that
+    ///   command keeps running in the shell; the call still returns its own
+    ///   result or error.
+    /// - `Send` carries [`Shell::send_input`](crate::Shell::send_input),
+    ///   streaming [`WinrmClient::upload_file`](crate::WinrmClient::upload_file)
+    ///   data chunks, and large `run_powershell*` scripts whose
+    ///   `-EncodedCommand` command line exceeds 8,100 characters. Allow
+    ///   `RequestKind::Send` if you use an allow-list hook with those calls.
     /// - `Delete` carries [`Shell::close`](crate::Shell::close),
     ///   [`WinrmClient::delete_shell`](crate::WinrmClient::delete_shell) and the
     ///   clean-up of `run_command*` and `run_powershell*`. When the switch
@@ -556,6 +566,26 @@ impl<S> WinrmClientBuilder<S> {
         self.remote_path_policy = policy;
         self
     }
+
+    /// Cap the raw file size accepted by streaming
+    /// [`WinrmClient::download_file`](crate::WinrmClient::download_file) calls
+    /// (and its variants).
+    ///
+    /// Defaults to `Some(1024 * 1024 * 1024)` (1 GiB) to protect local disk
+    /// space against a hostile or runaway server. Pass `None` to disable the
+    /// cap, or override it per transfer with
+    /// [`TransferOptions::max_download_bytes`](crate::TransferOptions::max_download_bytes).
+    /// Exceeding the limit fails with
+    /// [`TransferError::SizeLimit`](crate::TransferError::SizeLimit). When
+    /// staging into a temporary file (including hard-linked files in a
+    /// writable directory), the local destination is left untouched; when
+    /// rewriting directly in place in a read-only parent directory and the
+    /// host omits or under-reports `:SIZE:`, partial bytes may have been
+    /// written before the limit triggers.
+    pub fn max_download_bytes(mut self, limit: Option<u64>) -> Self {
+        self.max_download_bytes = limit;
+        self
+    }
 }
 
 impl WinrmClientBuilder<NeedsCredentials> {
@@ -567,6 +597,7 @@ impl WinrmClientBuilder<NeedsCredentials> {
             before_send: None,
             options: TransportOptions::default(),
             remote_path_policy: RemotePathPolicy::default(),
+            max_download_bytes: Some(crate::transfer::DEFAULT_MAX_DOWNLOAD_BYTES),
             log_soap_bodies: false,
             _state: std::marker::PhantomData,
         }
@@ -580,6 +611,7 @@ impl WinrmClientBuilder<NeedsCredentials> {
             before_send: self.before_send,
             options: self.options,
             remote_path_policy: self.remote_path_policy,
+            max_download_bytes: self.max_download_bytes,
             log_soap_bodies: self.log_soap_bodies,
             _state: std::marker::PhantomData,
         }
@@ -637,6 +669,7 @@ impl WinrmClientBuilder<Ready> {
         }
         client.transport.set_log_soap_bodies(self.log_soap_bodies);
         client.remote_path_policy = self.remote_path_policy;
+        client.max_download_bytes = self.max_download_bytes;
         Ok(client)
     }
 }

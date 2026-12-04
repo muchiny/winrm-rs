@@ -174,3 +174,61 @@ fn command_output_derives_debug_clone_and_eq() {
     assert_eq!(a, b);
     assert!(format!("{a:?}").contains("CommandOutput"));
 }
+
+#[test]
+fn encoded_powershell_fits_matches_actual_command_line_budget() {
+    for non_interactive in [true, false] {
+        let actual_fits = |script: &str| {
+            let encoded = encode_powershell_command(script);
+            let args: Vec<&str> = if non_interactive {
+                vec![
+                    NON_INTERACTIVE_FLAGS[0],
+                    NON_INTERACTIVE_FLAGS[1],
+                    "-EncodedCommand",
+                    &encoded,
+                ]
+            } else {
+                vec!["-EncodedCommand", &encoded]
+            };
+            command_line_len(POWERSHELL_EXE, &args) <= CMD_LINE_BUDGET
+        };
+        // Exact boundary around ~3,000 ASCII chars, plus multi-byte UTF-8 and
+        // 4-byte supplementary-plane emojis (surrogate pairs in UTF-16).
+        for len in [0, 1, 2990, 2995, 2996, 2997, 2998, 3005, 3008, 3010, 4000] {
+            let ascii = "a".repeat(len);
+            assert_eq!(
+                encoded_powershell_fits(&ascii, non_interactive),
+                actual_fits(&ascii),
+                "ascii len={len} non_interactive={non_interactive}"
+            );
+        }
+        for len in [1490, 1498, 1499, 1500, 1505, 1600] {
+            let emoji = "\u{1F600}".repeat(len);
+            assert_eq!(
+                encoded_powershell_fits(&emoji, non_interactive),
+                actual_fits(&emoji),
+                "emoji len={len} non_interactive={non_interactive}"
+            );
+        }
+    }
+}
+
+#[test]
+fn send_stdin_chunk_size_scales_with_envelope_and_clamps() {
+    assert_eq!(send_stdin_chunk_size(153_600), 64 * 1024);
+    assert_eq!(send_stdin_chunk_size(u32::MAX), 64 * 1024);
+    assert_eq!(send_stdin_chunk_size(0), 1_024);
+    let small = send_stdin_chunk_size(8_192);
+    assert_eq!(small, 3_072);
+    assert!(base64_len(small) + SEND_ENVELOPE_OVERHEAD <= 8_192);
+}
+
+#[test]
+fn split_utf8_chunk_respects_scalar_boundaries() {
+    assert_eq!(split_utf8_chunk("", 10), ("", ""));
+    assert_eq!(split_utf8_chunk("abcdef", 4), ("abcd", "ef"));
+    // "héllo" has 'é' spanning bytes 1..3; splitting at 2 backs up to 1.
+    assert_eq!(split_utf8_chunk("h\u{00e9}llo", 2), ("h", "\u{00e9}llo"));
+    // A 4-byte emoji with max_bytes=2 still makes forward progress by 1 char.
+    assert_eq!(split_utf8_chunk("\u{1F600}x", 2), ("\u{1F600}", "x"));
+}

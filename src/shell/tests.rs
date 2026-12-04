@@ -1973,3 +1973,106 @@ async fn shell_rejects_illegal_xml_1_0_chars_before_sending() {
         .count();
     assert_eq!(commands, 0);
 }
+
+#[tokio::test]
+async fn shell_run_powershell_streams_large_script_over_stdin() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_DELETE, ACTION_RECEIVE, ACTION_SEND, ACTION_SIGNAL,
+    };
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_CREATE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-BIG</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_COMMAND))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>CMD-BIG</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_SEND))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .mount(&server)
+        .await;
+    let clixml = b"#< CLIXML\r\n<Objs><S S=\"Error\">boom_x000D__x000A_</S></Objs>";
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_RECEIVE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stdout" CommandId="CMD-BIG">{}</rsp:Stream>
+                <rsp:Stream Name="stderr" CommandId="CMD-BIG">{}</rsp:Stream>
+                <rsp:CommandState CommandId="CMD-BIG" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                    <rsp:ExitCode>3</rsp:ExitCode>
+                </rsp:CommandState>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
+            B64.encode(b"caf\xc3\xa9\n"),
+            B64.encode(clixml),
+        )))
+        .mount(&server)
+        .await;
+    for action in [ACTION_SIGNAL, ACTION_DELETE] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(action))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+    let script = format!("# {}\nWrite-Output 'caf\u{00e9}'", "x".repeat(20_000));
+
+    let out = shell.run_powershell(&script).await.unwrap();
+    assert_eq!(out.exit_code, 3);
+    assert_eq!(out.stdout, "caf\u{00e9}\n".as_bytes());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "boom\r\n");
+
+    // Pre-cancelled token on a large script sends nothing.
+    let cancel = crate::CancellationToken::new();
+    cancel.cancel();
+    let cancelled = shell.run_powershell_with_cancel(&script, cancel).await;
+    assert!(matches!(cancelled, Err(WinrmError::Cancelled)));
+
+    shell.close().await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let bodies: Vec<String> = requests
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    let cmd = bodies
+        .iter()
+        .find(|b| b.contains(ACTION_COMMAND))
+        .expect("Command sent");
+    assert!(
+        cmd.contains("<rsp:Arguments>-Command</rsp:Arguments>"),
+        "{cmd}"
+    );
+    assert!(cmd.contains("<rsp:Arguments>-</rsp:Arguments>"), "{cmd}");
+    assert!(!cmd.contains("-EncodedCommand"), "{cmd}");
+
+    let sends: Vec<&String> = bodies.iter().filter(|b| b.contains(ACTION_SEND)).collect();
+    assert_eq!(sends.len(), 1);
+    assert!(sends[0].contains(r#"End="true""#), "{}", sends[0]);
+    let stream_b64 = sends[0]
+        .split_once(r#"End="true">"#)
+        .unwrap()
+        .1
+        .split_once("</rsp:Stream>")
+        .unwrap()
+        .0;
+    let decoded = B64.decode(stream_b64).unwrap();
+    assert_eq!(decoded, format!("{script}\r\n\r\n").into_bytes());
+}

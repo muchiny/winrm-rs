@@ -322,7 +322,8 @@ pub(crate) fn quote_server_text(text: &str, max_chars: usize) -> String {
 /// Errors of a file transfer
 /// ([`WinrmClient::upload_file`](crate::WinrmClient::upload_file),
 /// [`WinrmClient::download_file`](crate::WinrmClient::download_file), and
-/// their `_with_timeout` / `_with_cancel` variants).
+/// their `_with_timeout` / `_with_cancel` / `_with_progress` / `_with_options`
+/// variants).
 ///
 /// A transfer runs commands on the host, so it also ends with the other
 /// variants of [`WinrmError`]: this enum holds what is specific to it.
@@ -334,7 +335,7 @@ pub enum TransferError {
     /// [`RemotePathPolicy`](crate::RemotePathPolicy) does not allow.
     #[error("{0}")]
     RemotePath(String),
-    /// The local file of an upload could not be read. Nothing was sent.
+    /// The local file of an upload could not be read.
     #[error("failed to read local file {}: {error}", path.display())]
     #[non_exhaustive]
     LocalRead {
@@ -343,12 +344,12 @@ pub enum TransferError {
         /// What the operating system reported.
         error: std::io::Error,
     },
-    /// The local file of a download could not be written. The remote file
-    /// was read. The local file is replaced through a temporary file and a
-    /// rename, which leave it as it was when they fail. Where it has to be
-    /// rewritten in place (a file with several hard links, an owner the
-    /// replacement could not keep, a directory in which no file can be
-    /// created), a write that fails leaves it truncated.
+    /// The local file of a download could not be prepared or written. The
+    /// local file is replaced through a temporary file and a rename, which
+    /// leave it as it was when they fail. Where it has to be rewritten in
+    /// place (a file with several hard links, an owner the replacement could
+    /// not keep, a directory in which no file can be created), a write that
+    /// fails after bytes have arrived leaves it truncated.
     #[error("failed to write local file {}: {error}", path.display())]
     #[non_exhaustive]
     LocalWrite {
@@ -361,13 +362,34 @@ pub enum TransferError {
     /// message quotes what it printed on its error stream: the refusal of
     /// the path under
     /// [`RemotePathPolicy::LocalDrive`](crate::RemotePathPolicy::LocalDrive),
-    /// or the error of the host (no such directory, access denied). An
-    /// upload that fails after its first chunk leaves a partial file.
+    /// or the error of the host (no such directory, access denied). Uploads
+    /// stage into a remote temporary file before replacing the target, so a
+    /// failed upload leaves the destination untouched.
     #[error("{0}")]
     Host(String),
-    /// What the host printed for a download is not the base64 of a file.
+    /// What the host printed for a download is not a valid base64 transfer
+    /// stream.
     #[error("downloaded file: invalid base64: {0}")]
     Decode(String),
+    /// A download exceeded the configured
+    /// [`max_download_bytes`](crate::WinrmClientBuilder::max_download_bytes)
+    /// limit (either reported up front by the host or reached while decoding).
+    #[error("downloaded file exceeded max_download_bytes ({limit})")]
+    #[non_exhaustive]
+    SizeLimit {
+        /// The raw-byte limit that was exceeded.
+        limit: u64,
+    },
+    /// End-to-end SHA-256 verification detected a mismatch between sender and
+    /// receiver. The destination file was not replaced.
+    #[error("SHA-256 mismatch: expected {expected}, got {actual}")]
+    #[non_exhaustive]
+    ChecksumMismatch {
+        /// Lowercase hex SHA-256 expected by the verifying side.
+        expected: String,
+        /// Lowercase hex SHA-256 actually computed.
+        actual: String,
+    },
 }
 
 /// Errors from the CredSSP authentication protocol (MS-CSSP).

@@ -65,8 +65,9 @@
 
 use std::time::{Duration, Instant};
 use winrm_rs::{
-    AuthMethod, CancellationToken, EncryptionMode, RemotePathPolicy, SecretString, TransferError,
-    WinrmClient, WinrmConfig, WinrmCredentials, WinrmError,
+    AuthMethod, CancellationToken, EncryptionMode, RemotePathPolicy, RequestKind, SecretString,
+    TransferError, TransferOptions, TransferProgress, WinrmClient, WinrmConfig, WinrmCredentials,
+    WinrmError,
 };
 
 fn test_client() -> Option<(WinrmClient, String)> {
@@ -958,20 +959,14 @@ async fn network_drive_is_refused_by_the_host_under_local_drive() {
     );
 }
 
-/// A failed upload leaves no shell behind.
+/// A failed streaming upload leaves no shell and no remote temp file behind.
 ///
-/// A 4001-byte upload sends three chunks. A `before_send` hook refuses a
-/// Receive of the second chunk (request number 6 when each chunk takes one
-/// Receive: 1 Create; chunk 1: 2 Command, 3 Receive, 4 Signal; chunk 2:
-/// 5 Command, 6 Receive); the test depends only on the refusal happening
-/// before the clean-up Delete, which the hook allows. The open shells,
-/// counted by a separate client, must be back to their earlier value.
-///
-/// The `powershell.exe` process counts are printed before and after, not
-/// asserted: other tests and the counting client's own processes change them,
-/// and a leftover process with the shell count restored is a documented limit
-/// (the shell Delete does not end a running command on every host). Run the
-/// test alone (`-- --ignored --test-threads=1`) to read them.
+/// A 100 KiB upload sends two `Send` chunks (64 KiB + 36 KiB). A
+/// `before_send_with` hook refuses the second `Send` request while allowing
+/// `Signal`, cleanup `Command`/`Receive`, and `Delete`. The open shells,
+/// counted by a separate client, must be back to their earlier value, and the
+/// remote destination directory must hold neither the target file nor any
+/// `.winrm-rs-*.tmp` staging file.
 #[tokio::test]
 #[ignore = "needs the Windows bench: see the head of this file"]
 async fn upload_failure_leaves_no_shell_behind() {
@@ -985,8 +980,8 @@ async fn upload_failure_leaves_no_shell_behind() {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(5985);
-    let sent = Arc::new(AtomicU32::new(0));
-    let hook_sent = Arc::clone(&sent);
+    let sends = Arc::new(AtomicU32::new(0));
+    let hook_sends = Arc::clone(&sends);
     let client = WinrmClient::builder(WinrmConfig {
         auth_method: AuthMethod::Basic,
         encryption: EncryptionMode::Never,
@@ -994,7 +989,13 @@ async fn upload_failure_leaves_no_shell_behind() {
         ..WinrmConfig::http()
     })
     .credentials(WinrmCredentials::new(user, pass, ""))
-    .before_send(move || hook_sent.fetch_add(1, Ordering::SeqCst) + 1 != 6)
+    .before_send_with(move |req| {
+        if req.kind() == RequestKind::SendInput {
+            hook_sends.fetch_add(1, Ordering::SeqCst) + 1 != 2
+        } else {
+            true
+        }
+    })
     .build()
     .expect("build client");
 
@@ -1022,8 +1023,16 @@ async fn upload_failure_leaves_no_shell_behind() {
     // Unique per run, so that concurrent runs do not share files.
     let run_id = uuid::Uuid::new_v4().simple().to_string();
     let local = std::env::temp_dir().join(format!("winrm_rs_test_leak_{run_id}.bin"));
-    std::fs::write(&local, vec![0x5a_u8; 4001]).expect("write local file");
-    let remote_path = format!("C:\\Users\\Public\\winrm-rs-leak-{run_id}.bin");
+    std::fs::write(&local, vec![0x5a_u8; 100 * 1024]).expect("write local file");
+    let remote_dir = format!("C:\\Users\\Public\\winrm-rs-leak-{run_id}");
+    let remote_path = format!("{remote_dir}\\target.bin");
+    counter
+        .run_powershell(
+            &host,
+            &format!("New-Item -ItemType Directory -Path '{remote_dir}' -Force | Out-Null"),
+        )
+        .await
+        .expect("create remote test dir");
 
     let err = client
         .upload_file(&host, &local, &remote_path)
@@ -1031,23 +1040,40 @@ async fn upload_failure_leaves_no_shell_behind() {
         .unwrap_err();
     assert!(matches!(err, WinrmError::Cancelled), "{err:?}");
 
+    let leftover = counter
+        .run_powershell(
+            &host,
+            &format!("@(Get-ChildItem -LiteralPath '{remote_dir}' -Force).Count"),
+        )
+        .await
+        .expect("check leftover remote files");
+    let leftover_count: usize = String::from_utf8_lossy(&leftover.stdout)
+        .trim()
+        .parse()
+        .expect("parse leftover count");
+
     let shells_after = count(shells_script).await;
     let processes_after = count(processes_script).await;
     eprintln!(
         "open shells: before={shells_before} after={shells_after}; \
-         powershell.exe: before={processes_before} after={processes_after}"
+         powershell.exe: before={processes_before} after={processes_after}; \
+         leftover remote files={leftover_count}"
     );
 
     let _ = counter
         .run_powershell(
             &host,
             &format!(
-                "Remove-Item -LiteralPath '{remote_path}' -Force -ErrorAction SilentlyContinue"
+                "Remove-Item -LiteralPath '{remote_dir}' -Recurse -Force -ErrorAction SilentlyContinue"
             ),
         )
         .await;
     let _ = std::fs::remove_file(&local);
 
+    assert_eq!(
+        leftover_count, 0,
+        "remote temp or target file left behind after failed upload"
+    );
     assert_eq!(
         shells_after, shells_before,
         "shell leaked after failed upload"
@@ -2302,16 +2328,16 @@ async fn silent_command_completes_over_ntlm_sealed_http() {
 // traffic was sealed and that no re-authentication (a plaintext replay)
 // happened.
 
-/// A large upload and download round-trip over sealed NTLM: about a hundred
-/// upload chunks (several sealed requests each) and a download whose base64
-/// response runs to some 270 KB across several sealed Receive answers.
+/// A large upload and download round-trip over sealed NTLM: 200 KiB streamed
+/// through a single remote PowerShell process in each direction (~4 sealed
+/// `Send` requests on upload and a ~270 KB base64 stream on download).
 #[tokio::test]
 #[ignore = "needs the Windows bench: see the head of this file"]
 async fn ntlm_sealed_upload_and_download_large_file() {
     let (client, forwarder) = sealed_ntlm_client(|_| {}).await;
 
-    // 200 001 bytes: 101 chunks of 2000 bytes; varied bytes so a misplaced
-    // chunk cannot go unnoticed.
+    // 200 001 bytes: 4 streaming upload chunks (3 x 64 KiB + tail); varied
+    // bytes so a misplaced chunk cannot go unnoticed.
     let content: Vec<u8> = (0u32..200_001)
         .map(|i| u8::try_from((i.wrapping_mul(2_654_435_761) >> 24) & 0xFF).unwrap_or(0))
         .collect();
@@ -2340,7 +2366,7 @@ async fn ntlm_sealed_upload_and_download_large_file() {
 
     let largest_answer = forwarder.largest_answer_to_client();
     eprintln!(
-        "upload {upload_elapsed:?}, download {download_elapsed:?}, largest HTTP answer {largest_answer} bytes"
+        "200 KiB sealed round-trip: upload {upload_elapsed:?}, download {download_elapsed:?}, largest HTTP answer {largest_answer} bytes"
     );
     let _ = client
         .run_powershell(SEALED_HOST, &format!("Remove-Item '{remote_path}' -Force"))
@@ -2351,8 +2377,8 @@ async fn ntlm_sealed_upload_and_download_large_file() {
     let (sealed, negotiate) = sealed_traffic(&forwarder);
     assert_eq!(negotiate, 2, "one NTLM handshake, no re-authentication");
     assert!(
-        sealed >= 300,
-        "expected hundreds of sealed requests, got {sealed}"
+        (10..=60).contains(&sealed),
+        "expected streaming sealed request count (10..=60), got {sealed}"
     );
 }
 
@@ -6511,4 +6537,355 @@ async fn pinned_https_listener_refuses_a_wrong_pin() {
         let refused = client.run_command(&host, "whoami", &[]).await;
         assert!(refused.is_err(), "{label}: a wrong pin must be refused");
     }
+}
+
+// === Lot 1: Streaming transfers & large PowerShell scripts via stdin ===
+
+#[tokio::test]
+#[ignore = "needs the Windows bench: see the head of this file"]
+async fn streaming_upload_and_download_5mib_with_progress_and_sha256() {
+    const SIZE: usize = 5 * 1024 * 1024;
+    let (client, host) = test_client().expect("set WINRM_TEST_HOST and WINRM_TEST_PASS");
+
+    let payload: Vec<u8> = (0u32..SIZE as u32)
+        .map(|i| u8::try_from((i.wrapping_mul(2_654_435_761) >> 24) & 0xFF).unwrap_or(0))
+        .collect();
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let local_dir = std::env::temp_dir().join(format!("winrm_rs_stream5m_{run_id}"));
+    std::fs::create_dir_all(&local_dir).expect("create local dir");
+    let local_in = local_dir.join("in.bin");
+    let local_out = local_dir.join("out.bin");
+    std::fs::write(&local_in, &payload).expect("write 5 MiB input");
+
+    let remote_dir = format!("C:\\Windows\\Temp\\winrm-rs-5m-{run_id}");
+    let remote_path = format!("{remote_dir}\\payload.bin");
+    client
+        .run_powershell(
+            &host,
+            &format!("New-Item -ItemType Directory -Path '{remote_dir}' -Force | Out-Null"),
+        )
+        .await
+        .expect("create remote dir");
+
+    let mut up_events: Vec<TransferProgress> = Vec::new();
+    let up_start = Instant::now();
+    let bytes_up = client
+        .upload_file_with_options(
+            &host,
+            &local_in,
+            &remote_path,
+            TransferOptions::new()
+                .verify_sha256(true)
+                .on_progress(|p| up_events.push(p)),
+        )
+        .await
+        .expect("5 MiB streaming upload with SHA-256");
+    let up_elapsed = up_start.elapsed();
+    assert_eq!(bytes_up, SIZE as u64);
+    assert!(
+        up_events.len() >= 80,
+        "expected >= 80 upload ticks, got {}",
+        up_events.len()
+    );
+    assert_eq!(
+        up_events
+            .last()
+            .map(|p| (p.bytes_transferred, p.total_bytes)),
+        Some((SIZE as u64, Some(SIZE as u64)))
+    );
+    for w in up_events.windows(2) {
+        assert!(w[0].bytes_transferred <= w[1].bytes_transferred);
+    }
+
+    let mut down_events: Vec<TransferProgress> = Vec::new();
+    let down_start = Instant::now();
+    let bytes_down = client
+        .download_file_with_options(
+            &host,
+            &remote_path,
+            &local_out,
+            TransferOptions::new()
+                .verify_sha256(true)
+                .on_progress(|p| down_events.push(p)),
+        )
+        .await
+        .expect("5 MiB streaming download with SHA-256");
+    let down_elapsed = down_start.elapsed();
+    assert_eq!(bytes_down, SIZE as u64);
+    assert!(!down_events.is_empty());
+    assert_eq!(
+        down_events
+            .last()
+            .map(|p| (p.bytes_transferred, p.total_bytes)),
+        Some((SIZE as u64, Some(SIZE as u64)))
+    );
+    for w in down_events.windows(2) {
+        assert!(w[0].bytes_transferred <= w[1].bytes_transferred);
+    }
+    assert_eq!(
+        std::fs::read(&local_out).expect("read downloaded 5 MiB"),
+        payload,
+        "5 MiB round-trip content mismatch"
+    );
+
+    // Atomic overwrite via [IO.File]::Replace($tmp, $p, $null, $true) + empty file.
+    let small = local_dir.join("overwrite.bin");
+    std::fs::write(&small, b"replaced-atomically").expect("write small file");
+    let replaced = client
+        .upload_file_with_options(
+            &host,
+            &small,
+            &remote_path,
+            TransferOptions::new().verify_sha256(true),
+        )
+        .await
+        .expect("verified atomic overwrite");
+    assert_eq!(replaced, 19);
+    client
+        .download_file_with_options(
+            &host,
+            &remote_path,
+            &local_out,
+            TransferOptions::new().verify_sha256(true),
+        )
+        .await
+        .expect("download overwritten file");
+    assert_eq!(std::fs::read(&local_out).unwrap(), b"replaced-atomically");
+
+    let empty = local_dir.join("empty.bin");
+    std::fs::write(&empty, b"").expect("write empty file");
+    assert_eq!(
+        client
+            .upload_file_with_options(
+                &host,
+                &empty,
+                &remote_path,
+                TransferOptions::new().verify_sha256(true),
+            )
+            .await
+            .expect("empty verified upload"),
+        0
+    );
+    assert_eq!(
+        client
+            .download_file_with_options(
+                &host,
+                &remote_path,
+                &local_out,
+                TransferOptions::new().verify_sha256(true),
+            )
+            .await
+            .expect("empty verified download"),
+        0
+    );
+    assert_eq!(std::fs::read(&local_out).unwrap(), b"");
+
+    // Verify no leftover `.winrm-rs-*.tmp` on host.
+    let tmp_check = client
+        .run_powershell(
+            &host,
+            &format!(
+                "@(Get-ChildItem -LiteralPath '{remote_dir}' -Filter '.winrm-rs-*.tmp' -Force).Count"
+            ),
+        )
+        .await
+        .expect("check remote temps");
+    assert_eq!(
+        String::from_utf8_lossy(&tmp_check.stdout).trim(),
+        "0",
+        "remote temp file leaked"
+    );
+
+    eprintln!("5 MiB streaming + SHA-256: upload {up_elapsed:?}, download {down_elapsed:?}");
+    let _ = client
+        .run_powershell(
+            &host,
+            &format!(
+                "Remove-Item -LiteralPath '{remote_dir}' -Recurse -Force -ErrorAction SilentlyContinue"
+            ),
+        )
+        .await;
+    let _ = std::fs::remove_dir_all(&local_dir);
+}
+
+#[tokio::test]
+#[ignore = "needs the Windows bench: see the head of this file"]
+async fn streaming_download_over_50mib() {
+    const MIB: u64 = 1024 * 1024;
+    const SIZE_MIB: u64 = 52;
+    const EXPECTED_SIZE: u64 = SIZE_MIB * MIB;
+
+    let (client, host) = test_client().expect("set WINRM_TEST_HOST and WINRM_TEST_PASS");
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let remote_path = format!("C:\\Windows\\Temp\\winrm-rs-52m-{run_id}.bin");
+    let local_out = std::env::temp_dir().join(format!("winrm_rs_52m_{run_id}.bin"));
+
+    // Create a 52 MiB file directly on the host in ~0.2 s (exceeds old 48 MiB
+    // max_output_bytes ceiling).
+    let gen_script = format!(
+        "$p = '{remote_path}'; \
+         $blk = New-Object byte[] 1048576; \
+         for ($i = 0; $i -lt $blk.Length; $i++) {{ $blk[$i] = ($i * 7 + 13) -band 255 }}; \
+         $fs = [IO.File]::Create($p); \
+         try {{ for ($m = 0; $m -lt {SIZE_MIB}; $m++) {{ $blk[0] = $m; $fs.Write($blk, 0, $blk.Length) }} }} finally {{ $fs.Dispose() }}; \
+         (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()"
+    );
+    let generated = client
+        .run_powershell(&host, &gen_script)
+        .await
+        .expect("generate 52 MiB file on host");
+    assert_eq!(
+        generated.exit_code,
+        0,
+        "gen stderr: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let host_sha = String::from_utf8_lossy(&generated.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(host_sha.len(), 64, "unexpected host SHA-256: {host_sha:?}");
+
+    let start = Instant::now();
+    let mut ticks = 0usize;
+    let downloaded = client
+        .download_file_with_options(
+            &host,
+            &remote_path,
+            &local_out,
+            TransferOptions::new()
+                .verify_sha256(true)
+                .on_progress(|_| ticks += 1),
+        )
+        .await
+        .expect("52 MiB streaming download must exceed old 48 MiB ceiling");
+    let elapsed = start.elapsed();
+
+    assert_eq!(downloaded, EXPECTED_SIZE);
+    assert_eq!(
+        std::fs::metadata(&local_out)
+            .expect("stat 52 MiB file")
+            .len(),
+        EXPECTED_SIZE
+    );
+    assert!(
+        ticks >= 10,
+        "expected streaming progress ticks, got {ticks}"
+    );
+    eprintln!("52 MiB streaming download + SHA-256 (host={host_sha}): {elapsed:?} ({ticks} ticks)");
+
+    let _ = client
+        .run_powershell(
+            &host,
+            &format!(
+                "Remove-Item -LiteralPath '{remote_path}' -Force -ErrorAction SilentlyContinue"
+            ),
+        )
+        .await;
+    let _ = std::fs::remove_file(&local_out);
+}
+
+#[tokio::test]
+#[ignore = "needs the Windows bench: see the head of this file"]
+async fn run_powershell_15kib_unicode_and_write_error() {
+    let (client, host) = test_client().expect("set WINRM_TEST_HOST and WINRM_TEST_PASS");
+
+    // > 15 KiB script -> triggers stdin `-Command -` path (well above 8,100 chars).
+    let padding = "# ".to_string() + &"p".repeat(16_000);
+    let script = format!(
+        "{padding}\r\n\
+         $msg = 'caf\u{00e9}-\u{20ac}-\u{65e5}\u{672c}\u{8a9e}'\r\n\
+         Write-Output \"UNICODE:$msg\"\r\n\
+         Write-Error 'large-script-clixml-err'\r\n\
+         if ($true) {{\r\n\
+             Write-Output 'BLOCK:executed'\r\n\
+             exit 7\r\n\
+         }}"
+    );
+    assert!(script.len() > 15 * 1024);
+
+    // 1. Via WinrmClient::run_powershell
+    let out = client
+        .run_powershell(&host, &script)
+        .await
+        .expect("15 KiB run_powershell");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    eprintln!(
+        "15 KiB WinrmClient::run_powershell: exit={} stdout={stdout:?} stderr={stderr:?}",
+        out.exit_code
+    );
+    assert_eq!(out.exit_code, 7, "stdout={stdout:?} stderr={stderr:?}");
+    assert!(
+        stdout.contains("UNICODE:caf\u{00e9}-\u{20ac}-\u{65e5}\u{672c}\u{8a9e}"),
+        "Unicode corrupted on stdin: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("BLOCK:executed"),
+        "trailing multi-line block did not run: {stdout:?}"
+    );
+    assert!(
+        stderr.contains("large-script-clixml-err"),
+        "Write-Error missing: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("#< CLIXML"),
+        "raw CLIXML leaked: {stderr:?}"
+    );
+
+    // 2. Via Shell::run_powershell
+    let shell = client.open_shell(&host).await.expect("open shell");
+    let out2 = shell
+        .run_powershell(&script)
+        .await
+        .expect("15 KiB Shell::run_powershell");
+    shell.close().await.expect("close shell");
+    assert_eq!(out2.exit_code, 7);
+    assert!(
+        String::from_utf8_lossy(&out2.stdout)
+            .contains("UNICODE:caf\u{00e9}-\u{20ac}-\u{65e5}\u{672c}\u{8a9e}")
+    );
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("BLOCK:executed"));
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("large-script-clixml-err"));
+}
+
+#[tokio::test]
+#[ignore = "needs the Windows bench: see the head of this file"]
+async fn winrs_codepage_65001_utf8_without_output_encoding_override() {
+    let (client, host) = test_client().expect("set WINRM_TEST_HOST and WINRM_TEST_PASS");
+
+    // 1. Check cmd.exe codepage directly (set by WINRS_CODEPAGE=65001 in SOAP Create header).
+    let chcp = client
+        .run_command(&host, "cmd", &["/c", "chcp"])
+        .await
+        .expect("cmd /c chcp");
+    let chcp_out = String::from_utf8_lossy(&chcp.stdout);
+    eprintln!("cmd /c chcp: exit={} stdout={chcp_out:?}", chcp.exit_code);
+    assert_eq!(chcp.exit_code, 0);
+    assert!(
+        chcp_out.contains("65001"),
+        "expected active code page 65001 from WINRS_CODEPAGE, got: {chcp_out:?}"
+    );
+
+    // 2. Check PowerShell console encodings WITHOUT forcing [Console]::OutputEncoding.
+    let ps = client
+        .run_powershell(
+            &host,
+            "\"IN=$($([Console]::InputEncoding.CodePage)) OUT=$($([Console]::OutputEncoding.CodePage)) TXT=caf\u{00e9}-\u{20ac}\"",
+        )
+        .await
+        .expect("powershell encoding probe");
+    let ps_out = String::from_utf8_lossy(&ps.stdout);
+    eprintln!(
+        "PowerShell without override: exit={} stdout={ps_out:?} raw={:?}",
+        ps.exit_code, ps.stdout
+    );
+    assert_eq!(ps.exit_code, 0);
+    assert!(
+        ps_out.contains("IN=65001") && ps_out.contains("OUT=65001"),
+        "expected UTF-8 console codepage 65001 without override, got: {ps_out:?}"
+    );
+    assert!(
+        ps_out.contains("TXT=caf\u{00e9}-\u{20ac}"),
+        "expected UTF-8 round-trip without override, got: {ps_out:?}"
+    );
 }

@@ -165,6 +165,17 @@ fn an_error_names_its_cause_once() {
             "file transfer error: failed to read local file in.bin: denied",
         ),
         (
+            WinrmError::Transfer(TransferError::SizeLimit { limit: 4096 }),
+            "file transfer error: downloaded file exceeded max_download_bytes (4096)",
+        ),
+        (
+            WinrmError::Transfer(TransferError::ChecksumMismatch {
+                expected: "aa".into(),
+                actual: "bb".into(),
+            }),
+            "file transfer error: SHA-256 mismatch: expected aa, got bb",
+        ),
+        (
             WinrmError::OutputLimit {
                 kind: OutputKind::CommandOutput,
                 limit: 16,

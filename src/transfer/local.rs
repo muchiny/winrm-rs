@@ -7,6 +7,7 @@
 // or cross-owner files, so the destination stays untouched until verification
 // succeeds), and atomically renames (or stream-copies in place) on commit.
 
+#[cfg(unix)]
 use std::io::{Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 

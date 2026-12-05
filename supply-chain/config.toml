@@ -66,7 +66,7 @@ version = "1.8.1"
 criteria = "safe-to-run"
 
 [[exemptions.bytes]]
-version = "1.12.1"
+version = "1.12.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.cc]]
@@ -657,7 +657,7 @@ criteria = "safe-to-deploy"
 notes = "2026-12-03: security upgrade fixing RUSTSEC-2026-0592 (nested blob: URL stack overflow)"
 
 [[exemptions.uuid]]
-version = "1.29.1"
+version = "1.29.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.walkdir]]
@@ -693,7 +693,7 @@ version = "0.3.107"
 criteria = "safe-to-deploy"
 
 [[exemptions.webpki-roots]]
-version = "1.0.11"
+version = "1.0.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.winapi-util]]
@@ -801,7 +801,7 @@ version = "0.6.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.x509-cert]]
-version = "0.3.0"
+version = "0.3.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.yoke]]

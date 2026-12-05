@@ -36,3 +36,9 @@ who = "muchiny <45450136+muchiny@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 version = "1.9.1"
 notes = "2026-12-05: audited crate source, volatile_write/volatile_set, and barrier.rs (no_std, no build.rs, no I/O/env/net). All unsafe blocks are bounded to ptr::write_volatile / ptr::read_volatile / asm! compiler barriers with documented pointer validity invariants."
+
+[[audits.zeroize]]
+who = "muchiny <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "1.9.1 -> 1.9.2"
+notes = "2026-12-06: audited full src/ diff (added src/bulk.rs 114 LOC, updated src/barrier.rs and src/lib.rs; no build.rs, no I/O/env/net, no_std). On asm!-supported targets uses slice::fill / ptr::write_bytes + asm! optimization_barrier; portable fallback uses 16-byte chunked ptr::write_volatile via Rust 1.88 as_chunks_mut; zeroize_flat_type guards ZSTs before zeroize_byte_ptr."

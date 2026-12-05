@@ -10,8 +10,10 @@
 # Use the `out=... && eval` form above: a bare `eval "$(scripts/ci-kdc.sh)"`
 # ignores the exit code, so a failed setup would go unnoticed.
 #
-# Realm WINRM.TEST, KDC on 127.0.0.1:60088 (unprivileged: the KDC itself never
-# runs under sudo). Everything lives in one new temporary directory: krb5.conf,
+# Realm WINRM.TEST, KDC on 127.0.0.1 (unprivileged: the KDC itself never
+# runs under sudo; listens on a free port outside Linux's ephemeral range
+# 32768-60999 so prior test sockets in TIME_WAIT cannot cause EADDRINUSE).
+# Everything lives in one new temporary directory: krb5.conf,
 # kdc.conf, the database, the keytabs, the credential cache and the KDC log.
 # Principals: `user` (its ticket comes from a keytab and sits in KRB5CCNAME),
 # `pwuser` (random ephemeral password exported as KDC_PW_PRINCIPAL /
@@ -34,7 +36,32 @@
 set -euo pipefail
 
 readonly REALM=WINRM.TEST
-readonly KDC_PORT=60088
+
+# Pick an unused port in 18088..18187 (outside Linux's 32768..60999 ephemeral
+# range so hundreds of prior test sockets in TIME_WAIT never collide with it).
+pick_kdc_port() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - <<'PY'
+import socket
+for port in range(18088, 18188):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp, \
+         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        try:
+            tcp.bind(("127.0.0.1", port))
+            udp.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        print(port)
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+    return
+  fi
+  echo 18088
+}
+
+KDC_PORT=$(pick_kdc_port)
+readonly KDC_PORT
 
 log() {
   echo "ci-kdc: $*" >&2

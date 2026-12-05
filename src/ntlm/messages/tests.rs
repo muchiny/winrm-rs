@@ -7,7 +7,7 @@ fn client_challenge_of(type3: &[u8]) -> [u8; 8] {
 }
 
 #[test]
-#[ignore = "child process of fixed_rng_hooks_need_the_internal_feature"]
+#[ignore = "child process of fixed_rng_hooks_need_debug_cfg"]
 fn fixed_rng_hooks_child() {
     let challenge = decode_challenge_header(&crate::test_ntlm_server::challenge_header()).unwrap();
     let a = create_authenticate_message(&challenge, "u", "p", "").unwrap();
@@ -53,11 +53,11 @@ fn fixed_rng_hooks_child() {
 }
 
 // Runs in every build where the hooks are compiled out: debug without both
-// `credssp` and `__internal`, and release with or without them (the
-// release-profile job).
-#[cfg(not(all(debug_assertions, feature = "credssp", feature = "__internal")))]
+// `credssp` and `--cfg winrm_internal_debug` (even when `__internal` is on!),
+// and release with or without them (the release-profile job).
+#[cfg(not(all(debug_assertions, feature = "credssp", winrm_internal_debug)))]
 #[test]
-fn fixed_rng_hooks_need_the_internal_feature() {
+fn fixed_rng_hooks_need_debug_cfg() {
     #[expect(clippy::disallowed_methods, reason = "test-only subprocess")]
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -121,8 +121,9 @@ fn http_ntlm_ignores_credssp_debug_hooks_child() {
     println!("http-ntlm-ignores-credssp-hooks-ran");
 }
 
-/// Even in debug builds with `credssp` and `__internal`, `CREDSSP_FIXED_CC`,
-/// `CREDSSP_FIXED_RSK`, and `CREDSSP_DEBUG` never affect HTTP/HTTPS NTLM.
+/// Even in debug builds with `credssp` and `--cfg winrm_internal_debug`,
+/// `CREDSSP_FIXED_CC`, `CREDSSP_FIXED_RSK`, and `CREDSSP_DEBUG` never affect
+/// HTTP/HTTPS NTLM.
 #[test]
 fn http_ntlm_ignores_credssp_debug_hooks() {
     #[expect(clippy::disallowed_methods, reason = "test-only subprocess")]
@@ -152,7 +153,7 @@ fn http_ntlm_ignores_credssp_debug_hooks() {
     );
 }
 
-#[cfg(all(debug_assertions, feature = "credssp", feature = "__internal"))]
+#[cfg(all(debug_assertions, feature = "credssp", winrm_internal_debug))]
 #[test]
 #[ignore = "child process of credssp_honours_fixed_rng_hooks_in_debug_internal"]
 fn credssp_honours_fixed_rng_hooks_in_debug_internal_child() {
@@ -172,7 +173,7 @@ fn credssp_honours_fixed_rng_hooks_in_debug_internal_child() {
     println!("credssp-honours-fixed-rng-hooks-ran");
 }
 
-#[cfg(all(debug_assertions, feature = "credssp", feature = "__internal"))]
+#[cfg(all(debug_assertions, feature = "credssp", winrm_internal_debug))]
 #[test]
 fn credssp_honours_fixed_rng_hooks_in_debug_internal() {
     #[expect(clippy::disallowed_methods, reason = "test-only subprocess")]

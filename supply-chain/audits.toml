@@ -1,4 +1,38 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.md-5]]
+who = "muchiny <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "0.11.0"
+notes = "2026-12-05: audited full crate source (549 LOC, no_std, no build.rs, no I/O/env/net). Pure-Rust RFC 1321 soft compression on non-LoongArch targets; single unsafe core::arch::asm! block gated on loongarch64 with empty-slice guard and explicit clobbers; ZeroizeOnDrop wipes state and block_len when `zeroize` feature is enabled."
+
+[[audits.md4]]
+who = "muchiny <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "0.11.0"
+notes = "2026-12-05: audited full crate source (252 LOC, no_std, #![forbid(unsafe_code)], no build.rs, no I/O/env/net). Standard RFC 1320 MD4 rounds with ZeroizeOnDrop wiping state and block_len when `zeroize` feature is enabled."
+
+[[audits.quick-xml]]
+who = "muchiny <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "0.42.0"
+notes = "2026-12-05: audited crate configuration and reader/escape surface (#![forbid(unsafe_code)], build = false, no net/env/process calls; std::fs::File confined to explicit from_file constructors). Consumed with default-features = false via Reader::from_str and continuously fuzzed by fuzz_soap_parse and fuzz_soap_enumerate."
+
+[[audits.secrecy]]
+who = "muchiny <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "0.10.3"
+notes = "2026-12-05: audited full crate source (325 LOC, no_std, #![forbid(unsafe_code)], no build.rs, no I/O/env/net). Wraps Box<S> with ZeroizeOnDrop, redacted Debug output, explicit ExposeSecret access, and opt-in SerializableSecret marker."
+
+[[audits.subtle]]
+who = "muchiny <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "2.6.1"
+notes = "2026-12-05: audited crate source and both unsafe sites (no_std, no build.rs, no I/O/env/net): volatile read optimization barrier on owned Copy value and #[repr(i8)] cmp::Ordering select from valid Ordering values."
+
+[[audits.zeroize]]
+who = "muchiny <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "1.9.1"
+notes = "2026-12-05: audited crate source, volatile_write/volatile_set, and barrier.rs (no_std, no build.rs, no I/O/env/net). All unsafe blocks are bounded to ptr::write_volatile / ptr::read_volatile / asm! compiler barriers with documented pointer validity invariants."

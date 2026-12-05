@@ -44,9 +44,10 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::BytesMut;
-use cross_krb5::{AcceptFlags, ClientCtx, InitiateFlags, K5Ctx, ServerCtx, Step};
+use cross_krb5::{AcceptFlags, ClientCtx, InitiateFlags, K5Ctx, K5ServerCtx, ServerCtx, Step};
 use winrm_rs::{
-    AuthMethod, EncryptionMode, WinrmClient, WinrmConfig, WinrmCredentials, WinrmError,
+    AuthMethod, EncryptionMode, WinrmClient, WinrmClientBuilder, WinrmConfig, WinrmCredentials,
+    WinrmError,
 };
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -235,6 +236,8 @@ struct Acceptor {
     ctx: Mutex<Option<ServerCtx>>,
     /// The SOAP requests received (unsealed when they were sealed).
     soap: Mutex<Vec<String>>,
+    /// The authenticated client principal names reported by the acceptor.
+    clients: Mutex<Vec<String>>,
     /// What the acceptor could not handle; every test checks it is empty.
     problems: Mutex<Vec<String>>,
 }
@@ -242,7 +245,10 @@ struct Acceptor {
 impl Acceptor {
     fn answer(&self, request: &Request) -> Result<ResponseTemplate, String> {
         if let Some(ap_req) = negotiate_token(request)? {
-            let (ctx, own_ap_rep) = accept(&ap_req)?;
+            let (mut ctx, own_ap_rep) = accept(&ap_req)?;
+            if let Ok(client_name) = ctx.client() {
+                self.clients.lock().unwrap().push(client_name);
+            }
             let ap_rep = self.foreign_ap_rep.clone().unwrap_or(own_ap_rep);
             *self.ctx.lock().unwrap() = Some(ctx);
             let www_authenticate = format!("Negotiate {}", B64.encode(ap_rep));
@@ -283,6 +289,10 @@ impl Acceptor {
 
     fn soap(&self) -> Vec<String> {
         self.soap.lock().unwrap().clone()
+    }
+
+    fn clients(&self) -> Vec<String> {
+        self.clients.lock().unwrap().clone()
     }
 
     fn assert_no_problem(&self) {
@@ -471,5 +481,843 @@ async fn kdc_negotiate_refuses_downgrade_on_bad_ap_rep() {
             matches!(&err, WinrmError::Authentication(m) if m.contains("Kerberos mutual authentication failed")),
             "{encryption:?}: expected Kerberos mutual auth error (no NTLM downgrade), got {err:?}"
         );
+    }
+}
+
+/// Selecting the client principal explicitly via `kerberos_principal` succeeds
+/// against the real KDC and authenticates as that principal.
+#[tokio::test]
+#[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+async fn kdc_kerberos_principal_selects_explicit_principal() {
+    let (server, acceptor) = serve(None).await;
+    let config = WinrmConfig {
+        port: Some(server.address().port()),
+        use_tls: false,
+        auth_method: AuthMethod::Kerberos,
+        encryption: EncryptionMode::Auto,
+        connect_timeout_secs: 10,
+        operation_timeout_secs: 10,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let cli = WinrmClientBuilder::new(config)
+        .kerberos_principal("user@WINRM.TEST")
+        .credentials(WinrmCredentials::new("", "", ""))
+        .build()
+        .expect("client");
+    let shell = cli.create_shell("127.0.0.1").await.expect("create_shell");
+    acceptor.assert_no_problem();
+    assert_eq!(shell, "S1");
+    assert_eq!(acceptor.clients(), vec!["user@WINRM.TEST"]);
+}
+
+/// `kerberos_password_auth(true)` acquires a TGT directly from the KDC for
+/// `pwuser@WINRM.TEST` (which is NOT in `KRB5CCNAME`) via RFC 5588
+/// `gss_acquire_cred_with_password`, bypassing the default ccache's
+/// `user@WINRM.TEST`.
+#[tokio::test]
+#[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+async fn kdc_kerberos_password_auth_without_kinit() {
+    let principal = std::env::var("KDC_PW_PRINCIPAL")
+        .expect("KDC_PW_PRINCIPAL must be exported by scripts/ci-kdc.sh");
+    let secret = std::env::var("KDC_PW_SECRET")
+        .expect("KDC_PW_SECRET must be exported by scripts/ci-kdc.sh");
+
+    for encryption in [EncryptionMode::Auto, EncryptionMode::Never] {
+        let (server, acceptor) = serve(None).await;
+        let config = WinrmConfig {
+            port: Some(server.address().port()),
+            use_tls: false,
+            auth_method: AuthMethod::Kerberos,
+            encryption: encryption.clone(),
+            connect_timeout_secs: 10,
+            operation_timeout_secs: 10,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cli = WinrmClientBuilder::new(config)
+            .kerberos_password_auth(true)
+            .credentials(WinrmCredentials::new("pwuser", &secret, "WINRM.TEST"))
+            .build()
+            .expect("client");
+        let shell = cli.create_shell("127.0.0.1").await.expect("create_shell");
+        acceptor.assert_no_problem();
+        assert_eq!(shell, "S1", "{encryption:?}");
+        assert_eq!(
+            acceptor.clients(),
+            vec![principal.clone()],
+            "{encryption:?}"
+        );
+    }
+}
+
+/// Wrong password with `kerberos_password_auth(true)` fails locally at the KDC
+/// without touching the wire and without silently falling back to the default
+/// `KRB5CCNAME` ticket (`user@WINRM.TEST`).
+#[tokio::test]
+#[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+async fn kdc_kerberos_password_auth_wrong_password_fails() {
+    let (server, acceptor) = serve(None).await;
+    let config = WinrmConfig {
+        port: Some(server.address().port()),
+        use_tls: false,
+        auth_method: AuthMethod::Kerberos,
+        encryption: EncryptionMode::Auto,
+        connect_timeout_secs: 10,
+        operation_timeout_secs: 10,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let cli = WinrmClientBuilder::new(config)
+        .kerberos_password_auth(true)
+        .credentials(WinrmCredentials::new(
+            "pwuser",
+            "definitely-wrong-password",
+            "WINRM.TEST",
+        ))
+        .build()
+        .expect("client");
+    let err = cli.create_shell("127.0.0.1").await.unwrap_err();
+    acceptor.assert_no_problem();
+    assert!(
+        matches!(err, WinrmError::Authentication(_)),
+        "expected Authentication error on wrong Kerberos password, got {err:?}"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "wrong Kerberos password must fail at the KDC before contacting the server"
+    );
+}
+
+/// `AuthMethod::Negotiate` with `kerberos_password_auth(true)` authenticates as
+/// `pwuser@WINRM.TEST` over Kerberos without `kinit`, and respects an explicit
+/// `kerberos_principal` overriding `WinrmCredentials::username`.
+#[tokio::test]
+#[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+async fn kdc_negotiate_with_password_auth_selects_kerberos() {
+    let principal = std::env::var("KDC_PW_PRINCIPAL")
+        .expect("KDC_PW_PRINCIPAL must be exported by scripts/ci-kdc.sh");
+    let secret = std::env::var("KDC_PW_SECRET")
+        .expect("KDC_PW_SECRET must be exported by scripts/ci-kdc.sh");
+
+    let (server, acceptor) = serve(None).await;
+    let config = WinrmConfig {
+        port: Some(server.address().port()),
+        use_tls: false,
+        auth_method: AuthMethod::Negotiate,
+        encryption: EncryptionMode::Auto,
+        connect_timeout_secs: 10,
+        operation_timeout_secs: 10,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let cli = WinrmClientBuilder::new(config)
+        .kerberos_principal(&principal)
+        .kerberos_password_auth(true)
+        .credentials(WinrmCredentials::new("ignored-user", &secret, ""))
+        .build()
+        .expect("client");
+    let shell = cli.create_shell("127.0.0.1").await.expect("create_shell");
+    acceptor.assert_no_problem();
+    assert_eq!(shell, "S1");
+    assert_eq!(acceptor.clients(), vec![principal]);
+}
+
+/// Wrong password under `AuthMethod::Negotiate` with
+/// `kerberos_password_auth(true)` fails closed at the KDC before anything
+/// touches the wire — never silently falling back to NTLMv2.
+#[tokio::test]
+#[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+async fn kdc_negotiate_password_auth_wrong_password_fails_closed_before_wire() {
+    for encryption in [EncryptionMode::Auto, EncryptionMode::Never] {
+        let (server, acceptor) = serve(None).await;
+        let config = WinrmConfig {
+            port: Some(server.address().port()),
+            use_tls: false,
+            auth_method: AuthMethod::Negotiate,
+            encryption: encryption.clone(),
+            connect_timeout_secs: 10,
+            operation_timeout_secs: 10,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cli = WinrmClientBuilder::new(config)
+            .kerberos_password_auth(true)
+            .credentials(WinrmCredentials::new(
+                "pwuser",
+                "definitely-wrong-password",
+                "WINRM.TEST",
+            ))
+            .build()
+            .expect("client");
+        let err = cli.create_shell("127.0.0.1").await.unwrap_err();
+        acceptor.assert_no_problem();
+        assert!(
+            matches!(err, WinrmError::Authentication(_)),
+            "{encryption:?}: expected Authentication fail-closed, got {err:?}"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "{encryption:?}: wrong password must not fall back to NTLMv2 on the wire"
+        );
+    }
+}
+
+/// Server error responses on `establish` (401, 500, bad base64 in
+/// `WWW-Authenticate`) and unsealed `send_authenticated` (401, empty HTTP 500)
+/// map to the documented `WinrmError` variants.
+#[tokio::test]
+#[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+async fn kdc_error_responses_on_establish_and_unsealed() {
+    // 1. establish receiving HTTP 401 -> AuthRejected.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let err = client(&server, EncryptionMode::Auto)
+        .create_shell("127.0.0.1")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WinrmError::AuthRejected(_)), "{err:?}");
+
+    // 2. establish receiving HTTP 503 -> HttpStatus.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
+        .mount(&server)
+        .await;
+    let err = client(&server, EncryptionMode::Auto)
+        .create_shell("127.0.0.1")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WinrmError::HttpStatus { status: 503, .. }),
+        "{err:?}"
+    );
+
+    // 3. establish receiving invalid base64 in Negotiate -> Protocol.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).insert_header("WWW-Authenticate", "Negotiate !!!"))
+        .mount(&server)
+        .await;
+    let err = client(&server, EncryptionMode::Auto)
+        .create_shell("127.0.0.1")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WinrmError::Protocol(_)), "{err:?}");
+
+    // 4. unsealed receiving HTTP 401 -> AuthRejected.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let err = client(&server, EncryptionMode::Never)
+        .create_shell("127.0.0.1")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WinrmError::AuthRejected(_)), "{err:?}");
+
+    // 5. unsealed over HTTP receiving empty HTTP 500 -> AllowUnencrypted hint.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let err = client(&server, EncryptionMode::Never)
+        .create_shell("127.0.0.1")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, WinrmError::HttpStatus { status: 500, message, .. } if message.contains("AllowUnencrypted")),
+        "{err:?}"
+    );
+}
+
+/// Pooled sealed Kerberos connection reuse across multiple requests, plus
+/// clean reopen when the server announces `Connection: close` on `establish`.
+#[tokio::test]
+#[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+async fn kdc_sealed_reuses_connection_and_handles_connection_close() {
+    struct CloseOnce {
+        inner: Acceptor,
+        closed_first: std::sync::atomic::AtomicBool,
+    }
+    impl Respond for CloseOnce {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            match self.inner.answer(request) {
+                Ok(resp) => {
+                    if request.body.is_empty()
+                        && !self
+                            .closed_first
+                            .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        resp.insert_header("Connection", "close")
+                    } else {
+                        resp
+                    }
+                }
+                Err(problem) => {
+                    self.inner.problems.lock().unwrap().push(problem.clone());
+                    ResponseTemplate::new(400).set_body_string(problem)
+                }
+            }
+        }
+    }
+    struct ShareClose(Arc<CloseOnce>);
+    impl Respond for ShareClose {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            self.0.respond(request)
+        }
+    }
+
+    // 1. Pooled reuse across two sequential requests.
+    let (server, acceptor) = serve(None).await;
+    let cli = client(&server, EncryptionMode::Auto);
+    assert_eq!(cli.create_shell("127.0.0.1").await.unwrap(), "S1");
+    assert_eq!(cli.create_shell("127.0.0.1").await.unwrap(), "S1");
+    acceptor.assert_no_problem();
+    assert_eq!(acceptor.soap().len(), 2);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        3,
+        "1 establish AP-REQ + 2 sealed Creates on the reused connection"
+    );
+
+    // 2. Server returns `Connection: close` on the first establish response:
+    //    client reopens once and succeeds on the second connection.
+    let close_once = Arc::new(CloseOnce {
+        inner: Acceptor::default(),
+        closed_first: std::sync::atomic::AtomicBool::new(false),
+    });
+    let server2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ShareClose(Arc::clone(&close_once)))
+        .mount(&server2)
+        .await;
+    let cli2 = client(&server2, EncryptionMode::Auto);
+    assert_eq!(cli2.create_shell("127.0.0.1").await.unwrap(), "S1");
+    close_once.inner.assert_no_problem();
+    assert_eq!(close_once.inner.soap().len(), 1);
+}
+
+#[cfg(feature = "credssp")]
+mod kdc_tls_and_credssp {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+
+    use openssl::asn1::Asn1Time;
+    use openssl::bn::BigNum;
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::rsa::Rsa;
+    use openssl::ssl::{Ssl, SslAcceptor, SslMethod, SslStream, SslVersion};
+    use openssl::x509::X509Builder;
+    use openssl::x509::extension::SubjectAlternativeName;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    struct EphemeralCert {
+        der: Vec<u8>,
+        pkcs8_der: Vec<u8>,
+        pin_hex: String,
+        cbt: Vec<u8>,
+        openssl_cert: openssl::x509::X509,
+        openssl_key: PKey<openssl::pkey::Private>,
+    }
+
+    fn make_self_signed_cert() -> EphemeralCert {
+        let rsa = Rsa::generate(2048).unwrap();
+        let pkey = PKey::from_rsa(rsa).unwrap();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "127.0.0.1").unwrap();
+        let name = name.build();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&pkey).unwrap();
+        let not_before = Asn1Time::days_from_now(0).unwrap();
+        let not_after = Asn1Time::days_from_now(7).unwrap();
+        builder.set_not_before(&not_before).unwrap();
+        builder.set_not_after(&not_after).unwrap();
+        let san = SubjectAlternativeName::new()
+            .ip("127.0.0.1")
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(san).unwrap();
+        builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+        let cert = builder.build();
+        let der = cert.to_der().unwrap();
+        let pkcs8_der = pkey.private_key_to_pkcs8().unwrap();
+        let hash = Sha256::digest(&der);
+        let mut pin_hex = String::with_capacity(64);
+        for b in &hash {
+            use std::fmt::Write as _;
+            let _ = write!(pin_hex, "{b:02x}");
+        }
+        let mut cbt = b"tls-server-end-point:".to_vec();
+        cbt.extend_from_slice(&hash);
+        EphemeralCert {
+            der,
+            pkcs8_der,
+            pin_hex,
+            cbt,
+            openssl_cert: cert,
+            openssl_key: pkey,
+        }
+    }
+
+    fn rustls_acceptor(cert: &EphemeralCert) -> TlsAcceptor {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert.der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.pkcs8_der.clone())),
+            )
+            .unwrap();
+        TlsAcceptor::from(Arc::new(cfg))
+    }
+
+    async fn read_http_req<S: AsyncReadExt + Unpin>(
+        stream: &mut S,
+    ) -> Option<(Vec<(String, String)>, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end - 4]);
+        let mut headers = Vec::new();
+        let mut content_len = 0usize;
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let k_low = k.trim().to_ascii_lowercase();
+                let v_trim = v.trim().to_string();
+                if k_low == "content-length" {
+                    content_len = v_trim.parse().unwrap_or(0);
+                }
+                headers.push((k_low, v_trim));
+            }
+        }
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        Some((headers, body))
+    }
+
+    /// Kerberos and Negotiate over HTTPS with certificate pinning and RFC 5929
+    /// `tls-server-end-point` channel bindings verified by a real MIT KDC
+    /// acceptor context.
+    #[tokio::test]
+    #[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+    async fn kdc_kerberos_and_negotiate_over_https_with_cbt() {
+        let cert = Arc::new(make_self_signed_cert());
+        let tls_acceptor = rustls_acceptor(&cert);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_cbt = cert.cbt.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = tls_acceptor.clone();
+                let cbt = expected_cbt.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut authed = false;
+                    while let Some((headers, body)) = read_http_req(&mut tls).await {
+                        let auth = headers
+                            .iter()
+                            .find(|(k, _)| k == "authorization")
+                            .map(|(_, v)| v.as_str());
+                        if let Some(val) = auth {
+                            let b64 = val.strip_prefix("Negotiate ").unwrap();
+                            let ap_req = B64.decode(b64.trim()).unwrap();
+                            // Enforce exact `tls-server-end-point` channel binding!
+                            let pending =
+                                ServerCtx::new(AcceptFlags::empty(), Some(SPN), Some(&cbt))
+                                    .unwrap();
+                            let Step::Finished((_ctx, Some(ap_rep))) =
+                                pending.step(&ap_req).unwrap()
+                            else {
+                                panic!("expected single-step CBT Kerberos establish");
+                            };
+                            authed = true;
+                            let www = format!("Negotiate {}", B64.encode(&*ap_rep));
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nWWW-Authenticate: {www}\r\nContent-Length: 0\r\n\r\n"
+                            );
+                            tls.write_all(resp.as_bytes()).await.unwrap();
+                        } else if !authed {
+                            // Unauthenticated probe for server certificate (Windows closes).
+                            let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                            let _ = tls.write_all(resp.as_bytes()).await;
+                            break;
+                        } else {
+                            let soap = String::from_utf8(body).unwrap();
+                            let reply = shell_created(&soap).unwrap();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml;charset=UTF-8\r\nContent-Length: {}\r\n\r\n{}",
+                                reply.len(),
+                                reply
+                            );
+                            tls.write_all(resp.as_bytes()).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        for method in [AuthMethod::Kerberos, AuthMethod::Negotiate] {
+            let config = WinrmConfig {
+                port: Some(port),
+                use_tls: true,
+                auth_method: method.clone(),
+                encryption: EncryptionMode::Auto,
+                connect_timeout_secs: 10,
+                operation_timeout_secs: 10,
+                ..WinrmConfig::https()
+            };
+            let cli = WinrmClientBuilder::new(config)
+                .pin_server_certificate_sha256(&cert.pin_hex)
+                .credentials(WinrmCredentials::new("", "", ""))
+                .build()
+                .unwrap();
+            let s1 = cli
+                .create_shell("127.0.0.1")
+                .await
+                .expect("first HTTPS shell");
+            let s2 = cli
+                .create_shell("127.0.0.1")
+                .await
+                .expect("reused HTTPS shell");
+            assert_eq!(s1, "S1", "{method:?}");
+            assert_eq!(s2, "S1", "{method:?}");
+        }
+
+        // Also exercise Negotiate + kerberos_password_auth over HTTPS (reusing
+        // the pre-flight password-acquired credential for the CBT-bound AP-REQ).
+        let pw_secret = std::env::var("KDC_PW_SECRET")
+            .expect("KDC_PW_SECRET must be exported by scripts/ci-kdc.sh");
+        let pw_config = WinrmConfig {
+            port: Some(port),
+            use_tls: true,
+            auth_method: AuthMethod::Negotiate,
+            encryption: EncryptionMode::Auto,
+            connect_timeout_secs: 10,
+            operation_timeout_secs: 10,
+            ..WinrmConfig::https()
+        };
+        let pw_cli = WinrmClientBuilder::new(pw_config)
+            .pin_server_certificate_sha256(&cert.pin_hex)
+            .kerberos_password_auth(true)
+            .credentials(WinrmCredentials::new("pwuser", &pw_secret, "WINRM.TEST"))
+            .build()
+            .unwrap();
+        let s_pw = pw_cli
+            .create_shell("127.0.0.1")
+            .await
+            .expect("Negotiate password_auth HTTPS shell");
+        assert_eq!(s_pw, "S1");
+
+        server_task.abort();
+    }
+
+    // Minimal DER helpers for the in-process Kerberos-in-CredSSP test acceptor.
+    fn der_len(len: usize) -> Vec<u8> {
+        if len < 0x80 {
+            vec![u8::try_from(len).unwrap()]
+        } else if len < 0x100 {
+            vec![0x81, u8::try_from(len).unwrap()]
+        } else {
+            vec![
+                0x82,
+                u8::try_from(len >> 8).unwrap(),
+                u8::try_from(len & 0xff).unwrap(),
+            ]
+        }
+    }
+    fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend_from_slice(&der_len(val.len()));
+        out.extend_from_slice(val);
+        out
+    }
+    fn parse_tlv(input: &[u8]) -> (u8, &[u8], &[u8]) {
+        let tag = input[0];
+        let (len, rest) = if input[1] & 0x80 == 0 {
+            (usize::from(input[1]), &input[2..])
+        } else {
+            let n = usize::from(input[1] & 0x7f);
+            let mut l = 0usize;
+            for &b in &input[2..2 + n] {
+                l = (l << 8) | usize::from(b);
+            }
+            (l, &input[2 + n..])
+        };
+        (tag, &rest[..len], &rest[len..])
+    }
+    fn find_ctx(seq: &[u8], ctx_tag: u8) -> Option<&[u8]> {
+        let mut p = seq;
+        while !p.is_empty() {
+            let (tag, val, rest) = parse_tlv(p);
+            if tag == ctx_tag {
+                return Some(val);
+            }
+            p = rest;
+        }
+        None
+    }
+
+    struct MemBio {
+        incoming: VecDeque<u8>,
+        outgoing: Vec<u8>,
+    }
+    impl Read for MemBio {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.incoming.is_empty() {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "empty"));
+            }
+            let n = buf.len().min(self.incoming.len());
+            for (slot, byte) in buf.iter_mut().zip(self.incoming.drain(..n)) {
+                *slot = byte;
+            }
+            Ok(n)
+        }
+    }
+    impl Write for MemBio {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.outgoing.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// End-to-end Kerberos-inside-CredSSP handshake against an in-process
+    /// MS-CSSP acceptor backed by the real MIT KDC: exercises inner OpenSSL
+    /// TLS 1.2, SPNEGO `NegTokenInit([KRB5_OID], AP-REQ)`, `AP-REP` mutual
+    /// auth, `wrap_raw`/`unwrap_raw` on `pubKeyAuth`, and `TSCredentials`
+    /// delegation.
+    #[tokio::test]
+    #[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+    async fn kdc_credssp_kerberos_roundtrip() {
+        let cert = Arc::new(make_self_signed_cert());
+        let tls_acceptor = rustls_acceptor(&cert);
+        let spk = {
+            use x509_cert::der::Decode as _;
+            let parsed = x509_cert::Certificate::from_der(&cert.der).unwrap();
+            parsed
+                .tbs_certificate()
+                .subject_public_key_info()
+                .subject_public_key
+                .raw_bytes()
+                .to_vec()
+        };
+        let mut inner_builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        inner_builder
+            .set_min_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        inner_builder
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        inner_builder.set_certificate(&cert.openssl_cert).unwrap();
+        inner_builder.set_private_key(&cert.openssl_key).unwrap();
+        let inner_ctx = Arc::new(inner_builder.build().into_context());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let spk_srv = spk.clone();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut outer = tls_acceptor.accept(tcp).await.unwrap();
+            let mut ssl = Ssl::new(&inner_ctx).unwrap();
+            ssl.set_accept_state();
+            let mut inner = SslStream::new(
+                ssl,
+                MemBio {
+                    incoming: VecDeque::new(),
+                    outgoing: Vec::new(),
+                },
+            )
+            .unwrap();
+
+            let credssp_tok = |headers: &[(String, String)]| -> Vec<u8> {
+                let v = headers
+                    .iter()
+                    .find(|(k, _)| k == "authorization")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap();
+                B64.decode(v.strip_prefix("CredSSP ").unwrap().trim())
+                    .unwrap()
+            };
+            let send_401 = |tok: &[u8]| -> Vec<u8> {
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: CredSSP {}\r\nContent-Length: 0\r\n\r\n",
+                    B64.encode(tok)
+                )
+                .into_bytes()
+            };
+
+            // 1. Inner TLS 1.2 handshake rounds.
+            loop {
+                let (headers, _) = read_http_req(&mut outer).await.unwrap();
+                let incoming = credssp_tok(&headers);
+                inner.get_mut().incoming.extend(&incoming);
+                let done = match inner.do_handshake() {
+                    Ok(()) => true,
+                    Err(e)
+                        if e.code() == openssl::ssl::ErrorCode::WANT_READ
+                            || e.code() == openssl::ssl::ErrorCode::WANT_WRITE =>
+                    {
+                        false
+                    }
+                    Err(e) => panic!("inner TLS handshake error: {e}"),
+                };
+                let out = std::mem::take(&mut inner.get_mut().outgoing);
+                outer.write_all(&send_401(&out)).await.unwrap();
+                if done {
+                    break;
+                }
+            }
+
+            let read_ts_req = |inner: &mut SslStream<MemBio>, enc: &[u8]| -> Vec<u8> {
+                inner.get_mut().incoming.extend(enc);
+                let mut plain = vec![0u8; 65536];
+                let n = inner.ssl_read(&mut plain).unwrap();
+                plain.truncate(n);
+                plain
+            };
+            let write_ts_req = |inner: &mut SslStream<MemBio>, plain: &[u8]| -> Vec<u8> {
+                inner.ssl_write(plain).unwrap();
+                std::mem::take(&mut inner.get_mut().outgoing)
+            };
+
+            // 2. Round 3: Kerberos SPNEGO NegTokenInit -> AP-REP NegTokenResp.
+            let (headers, _) = read_http_req(&mut outer).await.unwrap();
+            let ts3 = read_ts_req(&mut inner, &credssp_tok(&headers));
+            let (_, ts3_seq, _) = parse_tlv(&ts3);
+            let nego_data = find_ctx(ts3_seq, 0xA1).unwrap();
+            let (_, seq_of, _) = parse_tlv(nego_data);
+            let (_, nego_item, _) = parse_tlv(seq_of);
+            let (_, tok_ctx, _) = parse_tlv(nego_item);
+            let (_, spnego_init, _) = parse_tlv(tok_ctx);
+            // Application 0 [SPNEGO OID, [0] NegTokenInit]
+            let (_, app0, _) = parse_tlv(spnego_init);
+            let (_, _spnego_oid, rest) = parse_tlv(app0);
+            let (_, ctx0_init, _) = parse_tlv(rest);
+            let (_, init_seq, _) = parse_tlv(ctx0_init);
+            let mech_tok_ctx = find_ctx(init_seq, 0xA2).unwrap();
+            let (_, ap_req, _) = parse_tlv(mech_tok_ctx);
+            let (mut krb_ctx, ap_rep) = accept(ap_req).unwrap();
+
+            let krb5_oid: &[u8] = &[
+                0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
+            ];
+            let mut resp_fields = Vec::new();
+            resp_fields.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x0A, &[0x00]))); // accept-completed
+            resp_fields.extend_from_slice(&der_tlv(0xA1, krb5_oid));
+            resp_fields.extend_from_slice(&der_tlv(0xA2, &der_tlv(0x04, &ap_rep)));
+            let spnego_resp = der_tlv(0xA1, &der_tlv(0x30, &resp_fields));
+            let nego_item_out = der_tlv(0x30, &der_tlv(0xA0, &der_tlv(0x04, &spnego_resp)));
+            let mut ts_out_fields = Vec::new();
+            ts_out_fields.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x02, &[6])));
+            ts_out_fields.extend_from_slice(&der_tlv(0xA1, &der_tlv(0x30, &nego_item_out)));
+            let ts_out = der_tlv(0x30, &ts_out_fields);
+            let enc = write_ts_req(&mut inner, &ts_out);
+            outer.write_all(&send_401(&enc)).await.unwrap();
+
+            // 3. Round 4: Kerberos pubKeyAuth + clientNonce -> server pubKeyAuth.
+            let (headers, _) = read_http_req(&mut outer).await.unwrap();
+            let ts4 = read_ts_req(&mut inner, &credssp_tok(&headers));
+            let (_, ts4_seq, _) = parse_tlv(&ts4);
+            let (_, pub_key_auth_enc, _) = parse_tlv(find_ctx(ts4_seq, 0xA3).unwrap());
+            let (_, client_nonce, _) = parse_tlv(find_ctx(ts4_seq, 0xA5).unwrap());
+            let client_hash = krb_ctx.unwrap(pub_key_auth_enc).unwrap();
+            let mut expected_client = Sha256::new();
+            expected_client.update(b"CredSSP Client-To-Server Binding Hash\0");
+            expected_client.update(client_nonce);
+            expected_client.update(&spk_srv);
+            assert_eq!(&*client_hash, expected_client.finalize().as_slice());
+
+            let mut server_hash = Sha256::new();
+            server_hash.update(b"CredSSP Server-To-Client Binding Hash\0");
+            server_hash.update(client_nonce);
+            server_hash.update(&spk_srv);
+            let wrapped_server = krb_ctx.wrap(true, &server_hash.finalize()).unwrap();
+            let mut ts4_out = Vec::new();
+            ts4_out.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x02, &[6])));
+            ts4_out.extend_from_slice(&der_tlv(0xA3, &der_tlv(0x04, &wrapped_server)));
+            let enc4 = write_ts_req(&mut inner, &der_tlv(0x30, &ts4_out));
+            outer.write_all(&send_401(&enc4)).await.unwrap();
+
+            // 4. Round 5: Kerberos-sealed TSCredentials + SOAP Create -> 200 OK.
+            let (headers, body) = read_http_req(&mut outer).await.unwrap();
+            let ts5 = read_ts_req(&mut inner, &credssp_tok(&headers));
+            let (_, ts5_seq, _) = parse_tlv(&ts5);
+            let (_, auth_info_enc, _) = parse_tlv(find_ctx(ts5_seq, 0xA2).unwrap());
+            let creds_der = krb_ctx.unwrap(auth_info_enc).unwrap();
+            assert!(!creds_der.is_empty());
+            let soap = String::from_utf8(body).unwrap();
+            let reply = shell_created(&soap).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml;charset=UTF-8\r\nContent-Length: {}\r\n\r\n{}",
+                reply.len(),
+                reply
+            );
+            outer.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let config = WinrmConfig {
+            port: Some(port),
+            use_tls: true,
+            auth_method: AuthMethod::CredSsp,
+            connect_timeout_secs: 10,
+            operation_timeout_secs: 10,
+            ..WinrmConfig::https()
+        };
+        let cli = WinrmClientBuilder::new(config)
+            .pin_server_certificate_sha256(&cert.pin_hex)
+            .credentials(WinrmCredentials::new("user", "delegated-pw", "WINRM.TEST"))
+            .build()
+            .unwrap();
+        let shell = cli
+            .create_shell("127.0.0.1")
+            .await
+            .expect("Kerberos-in-CredSSP create_shell");
+        assert_eq!(shell, "S1");
+        server_task.await.unwrap();
     }
 }

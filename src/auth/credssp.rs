@@ -2,7 +2,7 @@
 //
 // Validated end-to-end against Windows Server 2016, 2019, 2022 and 2025
 // (workgroup and Active Directory domain controller, both NTLMv2 and
-// Kerberos-inside-CredSSP; the `credssp` tests of `tests/integration_real.rs`,
+// Kerberos-inside-CredSSP; the `credssp` tests under `tests/integration_real/`,
 // which skip themselves on Server 2012 R2: its HTTPS listener shares no cipher
 // suite with rustls). The inner TLS leg pulls OpenSSL.
 //
@@ -49,8 +49,8 @@
 //
 // A byte-for-byte differential against pyspnego 0.12.1 on identical inputs
 // (fixed client challenge, session key and nonce — see the `CREDSSP_FIXED_*`
-// debug hooks, available in debug builds with the internal `__internal`
-// feature) matches at every step.
+// debug hooks, available only in debug builds compiled with
+// `RUSTFLAGS="--cfg winrm_internal_debug"`) matches at every step.
 //
 // The last blocker was the SPNEGO mechListMIC RC4 reset: Windows re-keys the
 // NTLM sealing handle right after the MIC is computed/verified (sequence
@@ -103,7 +103,7 @@ use response::HttpResponse;
 /// public key binding, and encrypted credential delegation. Requires HTTPS.
 pub(crate) struct CredSspAuth {
     pub(crate) username: String,
-    pub(crate) password: Zeroizing<String>,
+    pub(crate) password: Arc<Zeroizing<String>>,
     pub(crate) domain: String,
     /// The TLS contexts of the client. Only the outer verifier authenticates
     /// the server (`pubKeyAuth` binds only the inner TLS key), so the
@@ -123,6 +123,13 @@ pub(crate) struct CredSspAuth {
     /// the client).
     #[cfg(feature = "kerberos")]
     pub(crate) kdc_slots: Arc<tokio::sync::Semaphore>,
+    /// Optional explicit Kerberos client principal for Kerberos-inside-CredSSP.
+    #[cfg(feature = "kerberos")]
+    pub(crate) kerberos_principal: Option<String>,
+    /// Whether to acquire a Kerberos TGT directly from the KDC using
+    /// `self.password` (Unix only, RFC 5588).
+    #[cfg(all(feature = "kerberos", unix))]
+    pub(crate) kerberos_password_auth: bool,
 }
 
 impl CredSspAuth {

@@ -44,7 +44,7 @@ cargo nextest run --features kerberos
 # e.g. krb5-server and krb5-workstation on Fedora), then the cleanup line
 out=$(scripts/ci-kdc.sh) && eval "$out"
 cargo test --locked --features kerberos --test kerberos_kdc -- --ignored
-kill "$KDC_PID"; rm -rf "$KDC_DIR"; unset KRB5_CONFIG KRB5_KDC_PROFILE KRB5CCNAME KRB5_KTNAME KRB5RCACHETYPE KDC_PID KDC_DIR
+kill "$KDC_PID"; rm -rf "$KDC_DIR"; unset KRB5_CONFIG KRB5_KDC_PROFILE KRB5CCNAME KRB5_KTNAME KRB5RCACHETYPE KDC_PID KDC_DIR KDC_PW_PRINCIPAL KDC_PW_SECRET
 
 # Script test suites (fake cargo and gh: no build, no network)
 scripts/test-fuzz-args.sh
@@ -126,12 +126,14 @@ We follow [Conventional Commits](https://www.conventionalcommits.org/):
 The CredSSP handshake can be compared byte for byte with pyspnego. The debug
 environment hooks it needs (`SSLKEYLOGFILE`, `CREDSSP_DUMP`, `CREDSSP_DEBUG`,
 `CREDSSP_FIXED_CC`, `CREDSSP_FIXED_RSK` and `CREDSSP_FIXED_NONCE`) exist only
-in debug builds that enable the internal `__internal` feature. Pin the random
-values on both sides and dump the messages:
+in debug builds compiled with `RUSTFLAGS="--cfg winrm_internal_debug"` (not via
+the `__internal` Cargo feature, so no downstream dependency can unify them on).
+Pin the random values on both sides and dump the messages:
 
 ```bash
-CREDSSP_FIXED_CC=… CREDSSP_FIXED_RSK=… CREDSSP_FIXED_NONCE=… CREDSSP_DUMP=1 \
-  cargo test --features credssp,__internal --test integration_real \
+RUSTFLAGS="--cfg winrm_internal_debug" \
+  CREDSSP_FIXED_CC=… CREDSSP_FIXED_RSK=… CREDSSP_FIXED_NONCE=… CREDSSP_DUMP=1 \
+  cargo test --features credssp --test integration_real \
   credssp_run_command_whoami -- --ignored --nocapture
 ```
 

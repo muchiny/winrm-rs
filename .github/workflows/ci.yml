@@ -70,12 +70,16 @@ jobs:
           tool: cargo-hack@0.6.46
       - name: Install krb5 and OpenSSL headers
         run: sudo apt-get update && sudo apt-get install -y libkrb5-dev libssl-dev pkg-config
-      # Every combination of `kerberos`, `credssp` and `__internal`, from none
-      # to all (8 runs). What is dead code, or `pub` out of reach, depends on
-      # the features: the `#[expect]` written for one combination must hold
-      # in each of the others.
+      # Every combination of `kerberos`, `credssp`, `blocking` and `__internal`,
+      # from none to all (16 runs). What is dead code, or `pub` out of reach,
+      # depends on the features: the `#[expect]` written for one combination
+      # must hold in each of the others.
       - name: Clippy (every feature combination)
         run: cargo hack clippy --locked --feature-powerset --exclude-features default --all-targets -- -D warnings
+      - name: Clippy (winrm_internal_debug cfg)
+        env:
+          RUSTFLAGS: "-D warnings --cfg winrm_internal_debug"
+        run: cargo clippy --locked --all-targets --features credssp,__internal -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -97,8 +101,10 @@ jobs:
           tool: cargo-nextest@0.9.151
       - name: Run tests
         run: cargo nextest run --locked
+      - name: Run tests (blocking)
+        run: cargo nextest run --locked --features blocking
       - name: Run doc tests
-        run: cargo test --doc --locked
+        run: cargo test --doc --locked --features blocking
 
   test-kerberos:
     name: Test (kerberos)
@@ -145,6 +151,10 @@ jobs:
       - run: pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
       - run: cargo nextest run --locked --features credssp,__internal
       - run: cargo test --doc --locked --features credssp
+      - name: Verify winrm_internal_debug hooks in debug builds
+        env:
+          RUSTFLAGS: "-D warnings --cfg winrm_internal_debug"
+        run: cargo test --locked --lib --features credssp ntlm::messages::tests::
 
   kerberos-windows:
     # The SSPI branch of cross-krb5 (and the `cfg(windows)` wrap code of
@@ -214,14 +224,14 @@ jobs:
       - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
         with:
           tool: cargo-nextest@0.9.151
-      - name: Install libkrb5-dev
-        run: sudo apt-get update && sudo apt-get install -y libkrb5-dev
+      - name: Install krb5 and OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y libkrb5-dev libssl-dev pkg-config
       # Installs the MIT KDC, starts it and writes its environment to
       # $GITHUB_ENV for the next steps. The runner ends the KDC.
       - name: Start the KDC
         run: scripts/ci-kdc.sh
       - name: Kerberos tests against the KDC
-        run: cargo nextest run --locked --features kerberos --test kerberos_kdc --run-ignored only
+        run: cargo nextest run --locked --features kerberos,credssp --test kerberos_kdc --run-ignored only
       - name: KDC log
         if: failure() && env.KDC_DIR != ''
         run: cat "$KDC_DIR/kdc.log"
@@ -248,22 +258,34 @@ jobs:
       - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
         with:
           tool: cargo-llvm-cov@0.9.1
-      - name: Install OpenSSL headers
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
-      # Runs with the `credssp` feature, so the CredSSP code is measured and
-      # gated too. Coverage runs without --features kerberos: the Kerberos
-      # FFI glue is exercised by the kerberos-kdc job, not counted here.
-      - name: Generate coverage
+      - name: Install krb5 and OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y libkrb5-dev libssl-dev pkg-config
+      # Runs with `credssp`, `kerberos`, and `blocking` so every optional code
+      # path is measured and gated. The regular suite runs first with a clean
+      # environment (no KDC ticket cache), then a throwaway MIT KDC is started
+      # and `tests/kerberos_kdc.rs` exercises the Kerberos FFI glue into the
+      # same coverage profile without rebuilding.
+      - name: Run coverage (core + credssp + kerberos + blocking)
         run: >-
-          cargo llvm-cov --locked --features credssp --summary-only
-          --fail-under-lines 95 --ignore-filename-regex "$TEST_HELPERS"
-      # Reuses the profile data and the objects of the run above (built with
-      # `credssp`): no rebuild. `cargo llvm-cov report` takes no feature
-      # flags; it reads whatever that run left in the target directory.
+          cargo llvm-cov --no-report --locked --features credssp,kerberos,blocking
+      - name: Start the KDC
+        run: scripts/ci-kdc.sh
+      - name: Run coverage (Kerberos MIT KDC integration)
+        run: >-
+          cargo llvm-cov --no-report --locked --features credssp,kerberos,blocking
+          --test kerberos_kdc -- --ignored
+      - name: Check coverage threshold
+        run: >-
+          cargo llvm-cov report --summary-only --fail-under-lines 95
+          --ignore-filename-regex "$TEST_HELPERS"
+      # Reuses the merged profile data and objects of the runs above: no rebuild.
       - name: Cobertura report for SonarQube Cloud
         run: >-
           cargo llvm-cov report --cobertura --output-path cobertura.xml
           --ignore-filename-regex "$TEST_HELPERS"
+      - name: KDC log
+        if: failure() && env.KDC_DIR != ''
+        run: cat "$KDC_DIR/kdc.log"
       - name: Keep cobertura.xml for the sonar job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -299,13 +321,13 @@ jobs:
           toolchain: 1.100.0
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install OpenSSL headers
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - name: Install krb5 and OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y libkrb5-dev libssl-dev pkg-config
       # `--lib` only: the restriction lints of Cargo.toml target production
       # code, and with `--all-targets` the lib is checked twice (plain and test
       # harness), so every warning would reach SonarQube twice.
       - name: Clippy report (JSON)
-        run: cargo clippy --locked --lib --features credssp --message-format=json > clippy-report.json
+        run: cargo clippy --locked --lib --features credssp,kerberos,blocking --message-format=json > clippy-report.json
       - name: Keep clippy-report.json for the sonar job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -422,8 +444,10 @@ jobs:
       - name: Install krb5 and OpenSSL headers
         run: sudo apt-get update && sudo apt-get install -y libkrb5-dev libssl-dev pkg-config
       - run: cargo check --locked --all-targets
+      - run: cargo check --locked --all-targets --features blocking
       - run: cargo check --locked --all-targets --features kerberos
       - run: cargo check --locked --all-targets --features credssp
+      - run: cargo check --locked --all-targets --features credssp,kerberos,blocking
 
   deny:
     name: Dependency check
@@ -550,15 +574,17 @@ jobs:
 
   release-profile:
     # The release profile compiles out the debug-only environment hooks, even
-    # with the internal `__internal` feature that enables them in debug builds.
-    # This job builds it and runs the lib tests with `__internal` on. Among
-    # them, fixed_rng_hooks_need_the_internal_feature checks the two NTLM RNG
-    # hooks (CREDSSP_FIXED_CC, CREDSSP_FIXED_RSK): in the release code they
-    # cannot fix the client challenge or the random session key.
+    # when `--cfg winrm_internal_debug` and `__internal` are both enabled.
+    # This job builds it and runs the lib tests with both on. Among them,
+    # fixed_rng_hooks_need_debug_cfg checks the two NTLM RNG hooks
+    # (CREDSSP_FIXED_CC, CREDSSP_FIXED_RSK): in release code they cannot fix
+    # the client challenge or the random session key.
     name: Release profile
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      RUSTFLAGS: "-D warnings --cfg winrm_internal_debug"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -570,7 +596,7 @@ jobs:
       - name: Install krb5 and OpenSSL headers
         run: sudo apt-get update && sudo apt-get install -y libkrb5-dev libssl-dev pkg-config
       - run: cargo build --locked --release --all-features
-      - run: cargo test --locked --release --lib --features credssp,kerberos,__internal
+      - run: cargo test --locked --release --lib --features credssp,kerberos,blocking,__internal
 
   windows-system-proxy:
     # The test writes the per-user Windows proxy settings (HKCU) with an empty

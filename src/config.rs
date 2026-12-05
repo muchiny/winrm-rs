@@ -728,7 +728,7 @@ pub enum AuthMethod {
     /// set with [`WinrmClientBuilder::ntlm_workstation`](crate::WinrmClientBuilder::ntlm_workstation),
     /// which overrides it.
     Ntlm,
-    /// Kerberos authentication (requires `kerberos` feature and prior `kinit`).
+    /// Kerberos authentication (requires `kerberos` feature).
     ///
     /// Sends raw Kerberos GSS-API tokens (mechanism krb5, RFC 4121; not
     /// SPNEGO-wrapped) under the `Negotiate` HTTP scheme, via the system
@@ -737,8 +737,13 @@ pub enum AuthMethod {
     /// short/octal IPv4 in dotted-quad form, IPv6 without brackets); when the
     /// configured host already equals that parsed host up to ASCII case, its
     /// original spelling is kept. This is the same host the connection, the TLS
-    /// server name and the pin use. Credentials come from the ticket cache
-    /// (`kinit`), not from [`WinrmCredentials`].
+    /// server name and the pin use. By default credentials come from the ticket
+    /// cache (`kinit` / SSPI, optionally picking a principal with
+    /// [`WinrmClientBuilder::kerberos_principal`](crate::WinrmClientBuilder::kerberos_principal)),
+    /// not from [`WinrmCredentials`]; on Unix,
+    /// [`WinrmClientBuilder::kerberos_password_auth(true)`](crate::WinrmClientBuilder::kerberos_password_auth)
+    /// acquires a TGT directly from the KDC using [`WinrmCredentials`] via
+    /// RFC 5588 without `kinit`.
     ///
     /// What it guarantees: authentication of the client and, through the
     /// server's AP-REP, of the server (mutual authentication). Over plain HTTP
@@ -843,7 +848,7 @@ pub enum AuthMethod {
     /// with [`AuthMethod::Kerberos`] to the first hop.
     ///
     /// Validated live against Windows Server 2016, 2019, 2022 and 2025 (the
-    /// `credssp` tests of `tests/integration_real.rs`). Not validated on
+    /// `credssp` tests under `tests/integration_real/`). Not validated on
     /// Windows Server 2012 R2: its SCHANNEL pairs AES-GCM only with static-RSA
     /// key exchange, which `rustls` does not support, so the HTTPS leg shares
     /// no cipher suite with a default 2012 R2 listener and the live tests skip
@@ -868,7 +873,10 @@ pub enum AuthMethod {
     ///
     /// When the `kerberos` feature is enabled, each new connection or plain
     /// request first attempts to acquire a Kerberos service ticket locally for
-    /// `HTTP/<host>` (using the system ticket cache from `kinit` / SSPI). If a
+    /// `HTTP/<host>` (using the system ticket cache from `kinit` / SSPI,
+    /// optionally with [`WinrmClientBuilder::kerberos_principal`](crate::WinrmClientBuilder::kerberos_principal),
+    /// or directly via [`WinrmClientBuilder::kerberos_password_auth`](crate::WinrmClientBuilder::kerberos_password_auth)
+    /// on Unix). If a
     /// ticket is available, authentication runs with Kerberos (mutual
     /// authentication, `tls-server-end-point` channel binding over HTTPS,
     /// Kerberos sealing and `RelatesTo` binding when sealing applies). If no

@@ -2459,6 +2459,7 @@ dependencies = [
  "http",
  "hyper-util",
  "idna",
+ "libgssapi",
  "md-5",
  "md4",
  "openssl",

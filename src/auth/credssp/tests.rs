@@ -55,7 +55,7 @@ fn webpki() -> CredSspTls {
 fn mock_auth(tls: CredSspTls, max_response_bytes: usize) -> CredSspAuth {
     CredSspAuth {
         username: USER.into(),
-        password: Zeroizing::new(PASS.into()),
+        password: Arc::new(Zeroizing::new(PASS.into())),
         domain: String::new(),
         tls: Arc::new(tls),
         opts: CredSspConnOptions {
@@ -69,6 +69,10 @@ fn mock_auth(tls: CredSspTls, max_response_bytes: usize) -> CredSspAuth {
         kdc_timeout: Duration::from_secs(10),
         #[cfg(feature = "kerberos")]
         kdc_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        #[cfg(feature = "kerberos")]
+        kerberos_principal: None,
+        #[cfg(all(feature = "kerberos", unix))]
+        kerberos_password_auth: false,
     }
 }
 
@@ -236,7 +240,7 @@ async fn send_authenticated_is_one_session_per_request() {
 /// the delegation: a shell is created with the delegation round, then
 /// deleted on the same connection with no `Authorization` header. Run on
 /// an HTTPS listener without message encryption, its certificate pinned,
-/// with the variables of `tests/integration_real.rs`:
+/// with the variables of `tests/integration_real/`:
 /// `cargo test --lib --features credssp -- --ignored --nocapture credssp_live_connection_keeps_the_context`
 #[tokio::test]
 #[ignore = "needs a live host: WINRM_TEST_HOST, WINRM_TEST_USER, WINRM_TEST_PASS, WINRM_TEST_HTTPS_CERT_SHA256"]
@@ -296,7 +300,7 @@ async fn credssp_live_connection_keeps_the_context() {
     let opts = CredSspConnOptions::from_config(&config);
     let auth = CredSspAuth {
         username: user,
-        password: Zeroizing::new(pass),
+        password: Arc::new(Zeroizing::new(pass)),
         domain: String::new(),
         tls: Arc::clone(tls),
         opts: opts.clone(),
@@ -305,6 +309,10 @@ async fn credssp_live_connection_keeps_the_context() {
         kdc_timeout: Duration::from_secs(10),
         #[cfg(feature = "kerberos")]
         kdc_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        #[cfg(feature = "kerberos")]
+        kerberos_principal: None,
+        #[cfg(all(feature = "kerberos", unix))]
+        kerberos_password_auth: false,
     };
 
     let mut conn = CredSspConnection::connect(&endpoint, tls, dial, opts)

@@ -49,7 +49,7 @@ see [Choosing a transport](#choosing-a-transport).
 - **WQL queries** -- `run_wql` runs a WMI query through WS-Enumeration and returns the items as XML
 - **Timeouts and cancellation** -- `*_with_timeout` variants bound a whole call, `*_with_cancel` variants stop it on a `CancellationToken`
 - **Proxy support** -- HTTP(S) and SOCKS proxies (`WinrmConfig::proxy`, or the environment once opted in with `WinrmClientBuilder::use_env_proxy(true)`); CredSSP is tunnelled through `http://` and `socks5://` proxies
-- **Async/await** -- built on `tokio` and `reqwest`
+- **Async/await + optional blocking API** -- built on `tokio` and `reqwest`, with an opt-in synchronous facade (`winrm_rs::blocking`, feature `blocking`)
 - **TLS support** -- `rustls` backend, optional invalid cert acceptance
 - **Cross-platform** -- runs from Linux, macOS, or Windows
 
@@ -157,7 +157,7 @@ Over plain HTTP the client logs a WARN with target `winrm_rs::ntlm_over_http` at
 
 ```rust
 // Requires: cargo add winrm-rs --features kerberos
-// Requires: kinit user@REALM has been run
+// Requires: kinit user@REALM has been run (or use kerberos_password_auth(true) on Unix)
 let client = WinrmClient::new(
     WinrmConfig {
         auth_method: AuthMethod::Kerberos,
@@ -168,6 +168,8 @@ let client = WinrmClient::new(
 // Connect by host name: the service principal is HTTP/<host>.
 let out = client.run_command("server.corp.example", "whoami", &[]).await?;
 ```
+
+To select a specific principal from a credential cache collection (or SSPI on Windows), call `WinrmClientBuilder::kerberos_principal("alice@CORP.LOCAL")`. On Unix, `WinrmClientBuilder::kerberos_password_auth(true)` acquires a TGT directly from the KDC via GSS-API RFC 5588 (`gss_acquire_cred_with_password`) using `WinrmCredentials` without running external `kinit` or modifying `KRB5CCNAME`.
 
 Kerberos authenticates the client and, through its AP-REP, the server
 (required for sealing and over HTTPS; only `EncryptionMode::Never` over
@@ -565,9 +567,10 @@ short pass; a longer campaign runs nightly in CI.
 
 ## Integration tests
 
-Most tests run against `wiremock` and need no external setup. The file
-[`tests/integration_real.rs`](tests/integration_real.rs) targets a real
-Windows host and is ignored by default. To run it, set the following
+Most tests run against `wiremock` and need no external setup. The suite under
+[`tests/integration_real/`](tests/integration_real/main.rs) targets a real
+Windows host and is ignored by default (and excluded from the crates.io
+tarball). To run it, set the following
 environment variables and use `--ignored`:
 
 | Variable | Required | Default | Description |
@@ -591,7 +594,8 @@ cargo test --test integration_real -- --ignored
 | Feature | Status | Notes |
 |---|---|---|
 | *(default)* | stable | NTLMv2, Basic, Certificate auth; no optional deps |
-| `kerberos` | stable | Pulls `cross-krb5`; requires a working `kinit` |
+| `blocking` | stable | Synchronous wrapper (`winrm_rs::blocking::BlockingClient`, `BlockingShell`, `BlockingCommandStream`) backed by an internal single-threaded Tokio runtime |
+| `kerberos` | stable | Pulls `cross-krb5` (and `libgssapi` on Unix); supports default ticket cache (`kinit`), explicit client principal (`kerberos_principal`), and `kinit`-free password acquisition on Unix (`kerberos_password_auth`) |
 | `credssp` | stable | Double-hop delegation (negotiates Kerberos inside SPNEGO when combined with `--features kerberos` and a local ticket is available, otherwise NTLMv2). Needs `use_tls = true` with a verified certificate: it refuses `accept_invalid_certs = true`, so pin the listener certificate with `pin_server_certificate_sha256` or trust its CA with `add_root_certificates_pem`. Reaches the host through no proxy, or an `http://` or `socks5://` one set in `WinrmConfig::proxy` or, with `use_env_proxy(true)`, taken from the environment per request (an `https://` or `socks4://` proxy is refused). It does not apply `max_retries` (see `AuthMethod::CredSsp`). Each request holds one of the connection slots shared with the other connection-bound methods for its whole exchange (32 per host, 128 per client). Validated end-to-end against Windows Server 2016, 2019, 2022 and 2025 (workgroup and Active Directory domain controller, both NTLMv2 and Kerberos-in-CredSSP); not against Server 2012 R2, whose HTTPS listener shares no cipher suite with `rustls`. Delegates your cleartext password to the target: use it only toward hosts you trust as much as the account. Transfers refuse UNC paths by default since 2.0, so a double-hop to a share needs `.remote_path_policy(RemotePathPolicy::Any)` on the builder. Links the host OpenSSL; see below. |
 
 ### `credssp` and the host OpenSSL

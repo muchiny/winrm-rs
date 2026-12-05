@@ -13,8 +13,10 @@
 # Realm WINRM.TEST, KDC on 127.0.0.1:60088 (unprivileged: the KDC itself never
 # runs under sudo). Everything lives in one new temporary directory: krb5.conf,
 # kdc.conf, the database, the keytabs, the credential cache and the KDC log.
-# Principals: `user` (its ticket comes from a keytab: no password anywhere) and
-# the services HTTP/localhost and HTTP/127.0.0.1 (the client names the service
+# Principals: `user` (its ticket comes from a keytab and sits in KRB5CCNAME),
+# `pwuser` (random ephemeral password exported as KDC_PW_PRINCIPAL /
+# KDC_PW_SECRET, NOT in KRB5CCNAME, for RFC 5588 password-auth tests), and the
+# services HTTP/localhost and HTTP/127.0.0.1 (the client names the service
 # after the URL host), whose keys are in the acceptor keytab.
 #
 # Output: under GitHub Actions the variables go to $GITHUB_ENV; otherwise they
@@ -133,6 +135,14 @@ kadmin_local() {
   return 0
 }
 kadmin_local "addprinc -randkey user"
+pw_secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+if in_ci; then
+  printf '::add-mask::%s\n' "$pw_secret"
+fi
+# Feed the password on stdin (not `-q` argv, avoiding `/proc/<pid>/cmdline`)
+# and silence kadmin.local's interactive command echo so `$pw_secret` never
+# appears on stderr.
+printf 'addprinc -pw %s pwuser\n' "$pw_secret" | kadmin.local -r "$REALM" >/dev/null 2>&1 || true
 kadmin_local "addprinc -randkey HTTP/localhost"
 kadmin_local "addprinc -randkey HTTP/127.0.0.1"
 kadmin_local "ktadd -k $D/user.keytab user"
@@ -186,7 +196,10 @@ klist >&2 || {
 
 export KDC_PID
 export KDC_DIR="$D"
-names=(KRB5_CONFIG KRB5_KDC_PROFILE KRB5CCNAME KRB5_KTNAME KRB5RCACHETYPE KDC_PID KDC_DIR)
+export KDC_PW_PRINCIPAL="pwuser@$REALM"
+export KDC_PW_SECRET="$pw_secret"
+unset pw_secret
+names=(KRB5_CONFIG KRB5_KDC_PROFILE KRB5CCNAME KRB5_KTNAME KRB5RCACHETYPE KDC_PID KDC_DIR KDC_PW_PRINCIPAL KDC_PW_SECRET)
 if in_ci; then
   for name in "${names[@]}"; do
     printf '%s=%s\n' "$name" "${!name}" >>"$GITHUB_ENV" || {

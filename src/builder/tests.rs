@@ -591,3 +591,307 @@ fn builder_and_typestate_markers_implement_redacted_debug() {
         );
     }
 }
+
+#[cfg(feature = "kerberos")]
+struct TempClientCert {
+    dir: std::path::PathBuf,
+    cert: String,
+    key: String,
+}
+
+#[cfg(feature = "kerberos")]
+impl TempClientCert {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("winrm-builder-pki-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("client.pem");
+        let key = dir.join("client.key");
+        std::fs::write(&cert, crate::test_pki::EC_CERT_PEM).unwrap();
+        std::fs::write(&key, crate::test_pki::EC_KEY_PKCS8_PEM).unwrap();
+        Self {
+            dir,
+            cert: cert.to_string_lossy().into_owned(),
+            key: key.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+#[cfg(feature = "kerberos")]
+impl Drop for TempClientCert {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn kerberos_principal_validation_and_redaction() {
+    let krb_cfg = || WinrmConfig {
+        auth_method: AuthMethod::Kerberos,
+        ..WinrmConfig::http()
+    };
+
+    // Debug output redacts kerberos_principal just like WinrmCredentials.
+    let dbg_builder = WinrmClientBuilder::new(krb_cfg())
+        .kerberos_principal("secret-alice@CORP.LOCAL")
+        .credentials(WinrmCredentials::new("", "", ""));
+    let dbg = format!("{dbg_builder:?}");
+    assert!(
+        !dbg.contains("secret-alice@CORP.LOCAL"),
+        "kerberos_principal leaked in Debug: {dbg}"
+    );
+    assert!(
+        dbg.contains("kerberos_principal: Some(\"<redacted>\")"),
+        "{dbg}"
+    );
+
+    let oversized = format!("{}@CORP.LOCAL", "a".repeat(510));
+    for bad in [
+        "",
+        "   ",
+        " alice@CORP.LOCAL",
+        "alice@CORP.LOCAL ",
+        "alice @CORP.LOCAL",
+        "alice\0@CORP",
+        "alice\r\n@CORP",
+        "alice\t@CORP",
+        r"CORP\alice",
+        r"alice\0@CORP.LOCAL",
+        r"alice\n@CORP.LOCAL",
+        "alice/admin@CORP.LOCAL",
+        "@CORP.LOCAL",
+        "alice@",
+        "a@b@CORP.LOCAL",
+        oversized.as_str(),
+    ] {
+        let err = WinrmClientBuilder::new(krb_cfg())
+            .kerberos_principal(bad)
+            .credentials(WinrmCredentials::new("", "", ""))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Config(m) if m.contains("kerberos_principal")),
+            "{bad:?}: {err:?}"
+        );
+    }
+
+    #[cfg(not(feature = "kerberos"))]
+    {
+        let err = WinrmClientBuilder::new(krb_cfg())
+            .kerberos_principal("alice@CORP.LOCAL")
+            .credentials(WinrmCredentials::new("", "", ""))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Config(m) if m.contains("kerberos")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(feature = "kerberos")]
+    {
+        let pki = TempClientCert::new();
+
+        for method in [AuthMethod::Ntlm, AuthMethod::Basic, AuthMethod::Certificate] {
+            let is_cert = matches!(method, AuthMethod::Certificate);
+            let cfg = WinrmConfig {
+                use_tls: is_cert,
+                client_cert_pem: is_cert.then(|| pki.cert.clone()),
+                client_key_pem: is_cert.then(|| pki.key.clone()),
+                auth_method: method.clone(),
+                encryption: EncryptionMode::Never,
+                ..WinrmConfig::http()
+            };
+            let err = WinrmClientBuilder::new(cfg)
+                .kerberos_principal("alice@CORP.LOCAL")
+                .credentials(WinrmCredentials::new("u", "p", ""))
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(&err, WinrmError::Config(m) if m.contains("kerberos_principal")),
+                "{method:?}: {err:?}"
+            );
+        }
+
+        let client = WinrmClientBuilder::new(krb_cfg())
+            .kerberos_principal("alice@CORP.LOCAL")
+            .credentials(WinrmCredentials::new("", "", ""))
+            .build()
+            .unwrap();
+        assert_eq!(
+            client.transport.options().kerberos_principal.as_deref(),
+            Some("alice@CORP.LOCAL")
+        );
+        assert!(!client.transport.options().kerberos_password_auth);
+    }
+}
+
+#[test]
+fn kerberos_password_auth_validation() {
+    let krb_cfg = || WinrmConfig {
+        auth_method: AuthMethod::Kerberos,
+        ..WinrmConfig::http()
+    };
+
+    #[cfg(not(feature = "kerberos"))]
+    {
+        let err = WinrmClientBuilder::new(krb_cfg())
+            .kerberos_password_auth(true)
+            .credentials(WinrmCredentials::new("alice", "pw", "CORP.LOCAL"))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Config(m) if m.contains("kerberos")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(all(feature = "kerberos", not(unix)))]
+    {
+        let err = WinrmClientBuilder::new(krb_cfg())
+            .kerberos_password_auth(true)
+            .credentials(WinrmCredentials::new("alice", "pw", "CORP.LOCAL"))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Config(m) if m.contains("Unix")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(all(feature = "kerberos", unix))]
+    {
+        let pki = TempClientCert::new();
+
+        // Refused for non-Kerberos auth methods (including Certificate).
+        for method in [AuthMethod::Ntlm, AuthMethod::Basic, AuthMethod::Certificate] {
+            let is_cert = matches!(method, AuthMethod::Certificate);
+            let cfg = WinrmConfig {
+                use_tls: is_cert,
+                client_cert_pem: is_cert.then(|| pki.cert.clone()),
+                client_key_pem: is_cert.then(|| pki.key.clone()),
+                auth_method: method.clone(),
+                encryption: EncryptionMode::Never,
+                ..WinrmConfig::http()
+            };
+            let err = WinrmClientBuilder::new(cfg)
+                .kerberos_password_auth(true)
+                .credentials(WinrmCredentials::new("alice", "pw", "CORP.LOCAL"))
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(&err, WinrmError::Config(m) if m.contains("kerberos_password_auth")),
+                "{method:?}: {err:?}"
+            );
+        }
+
+        // Refused when password is empty or contains NUL.
+        let err = WinrmClientBuilder::new(krb_cfg())
+            .kerberos_password_auth(true)
+            .credentials(WinrmCredentials::new("alice", "", "CORP.LOCAL"))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Config(m) if m.contains("non-empty password")),
+            "{err:?}"
+        );
+        let err = WinrmClientBuilder::new(krb_cfg())
+            .kerberos_password_auth(true)
+            .credentials(WinrmCredentials::new("alice", "bad\0pw", "CORP.LOCAL"))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Config(m) if m.contains("NUL")),
+            "{err:?}"
+        );
+
+        // Refused when neither kerberos_principal nor username is provided.
+        let err = WinrmClientBuilder::new(krb_cfg())
+            .kerberos_password_auth(true)
+            .credentials(WinrmCredentials::new("", "pw", "CORP.LOCAL"))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Config(m) if m.contains("client principal")),
+            "{err:?}"
+        );
+
+        // Refused when username uses NetBIOS DOMAIN\user syntax.
+        let err = WinrmClientBuilder::new(krb_cfg())
+            .kerberos_password_auth(true)
+            .credentials(WinrmCredentials::new(r"CORP\alice", "pw", ""))
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(&err, WinrmError::Config(m) if m.contains("DOMAIN\\user")),
+            "{err:?}"
+        );
+
+        // Refused when username or domain forms an invalid principal.
+        for (user, dom) in [
+            ("alice\0", "CORP.LOCAL"),
+            ("alice", "CORP\nLOCAL"),
+            ("alice", "CORP@LOCAL"),
+            ("alice ", "CORP.LOCAL"),
+            ("alice/admin", "CORP.LOCAL"),
+            ("alice@", ""),
+        ] {
+            let err = WinrmClientBuilder::new(krb_cfg())
+                .kerberos_password_auth(true)
+                .credentials(WinrmCredentials::new(user, "pw", dom))
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(&err, WinrmError::Config(m) if m.contains("kerberos_password_auth")),
+                "({user:?}, {dom:?}): {err:?}"
+            );
+        }
+
+        // Valid configurations: explicit principal, UPN username, username+domain, bare username.
+        for (explicit, user, dom) in [
+            (Some("explicit@CORP.LOCAL"), "", ""),
+            (None, "alice@CORP.LOCAL", ""),
+            (None, "alice", "corp.local"),
+            (None, "alice", ""),
+        ] {
+            let mut b = WinrmClientBuilder::new(krb_cfg()).kerberos_password_auth(true);
+            if let Some(p) = explicit {
+                b = b.kerberos_principal(p);
+            }
+            let cli = b
+                .credentials(WinrmCredentials::new(user, "pw", dom))
+                .build()
+                .unwrap();
+            assert!(cli.transport.options().kerberos_password_auth);
+        }
+
+        // Negotiate accepts kerberos_password_auth too.
+        let neg = WinrmClientBuilder::new(WinrmConfig {
+            auth_method: AuthMethod::Negotiate,
+            ..WinrmConfig::http()
+        })
+        .kerberos_password_auth(true)
+        .credentials(WinrmCredentials::new("alice", "pw", "CORP.LOCAL"))
+        .build()
+        .unwrap();
+        assert!(neg.transport.options().kerberos_password_auth);
+
+        // CredSSP accepts kerberos_principal + kerberos_password_auth too.
+        #[cfg(feature = "credssp")]
+        {
+            let credssp = WinrmClientBuilder::new(WinrmConfig {
+                auth_method: AuthMethod::CredSsp,
+                ..WinrmConfig::https()
+            })
+            .kerberos_principal("svc@CORP.LOCAL")
+            .kerberos_password_auth(true)
+            .credentials(WinrmCredentials::new("alice", "pw", "CORP.LOCAL"))
+            .build()
+            .unwrap();
+            assert!(credssp.transport.options().kerberos_password_auth);
+            assert_eq!(
+                credssp.transport.options().kerberos_principal.as_deref(),
+                Some("svc@CORP.LOCAL")
+            );
+        }
+    }
+}

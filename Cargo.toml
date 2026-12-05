@@ -15,7 +15,10 @@ include = [
     # The answers of real servers that src/soap/parser/tests.rs includes.
     "/src/soap/parser/fixtures/*.xml",
     "/examples/**/*.rs",
-    "/tests/**/*.rs",
+    # Self-contained integration tests only; `tests/integration_real/` targets
+    # a private Hyper-V Windows lab and is intentionally excluded from the
+    # published crates.io tarball.
+    "/tests/*.rs",
     "/Cargo.toml",
     "/LICENSE-MIT",
     "/LICENSE-APACHE",
@@ -23,9 +26,15 @@ include = [
     "/CHANGELOG.md",
 ]
 
+[package.metadata.docs.rs]
+features = ["blocking"]
+
 [features]
 default = []
-kerberos = ["dep:cross-krb5"]
+kerberos = ["dep:cross-krb5", "dep:libgssapi"]
+# Synchronous wrapper (`winrm_rs::blocking`) backed by a shared internal
+# single-worker Tokio runtime.
+blocking = ["tokio/net", "tokio/rt-multi-thread"]
 # CredSSP (double-hop delegation). Validated end-to-end against Windows Server
 # 2016, 2019, 2022 and 2025 (workgroup and AD DC, NTLMv2 and Kerberos-in-CredSSP;
 # the live tests named `credssp`); Server 2012 R2 is skipped because its SCHANNEL
@@ -35,14 +44,16 @@ kerberos = ["dep:cross-krb5"]
 # Microsoft CredSSP server silently drops the context after Type3 +
 # pubKeyAuth. See `OpenSslMemTls` in `src/auth/credssp/tls.rs`.
 credssp = ["dep:tokio-rustls", "dep:x509-cert", "dep:openssl"]
-# Internal-only. Re-exports crate internals needed by `fuzz/` targets.
-# NOT part of the public API. Do not enable from downstream code — any
-# item gated by this feature may change or disappear without a SemVer
-# bump. With debug assertions it also enables the environment debug hooks
-# `SSLKEYLOGFILE` (CredSSP outer TLS), `CREDSSP_DUMP`, `CREDSSP_DEBUG`,
-# `CREDSSP_FIXED_CC`, `CREDSSP_FIXED_RSK` and `CREDSSP_FIXED_NONCE`, used by
-# `fuzz/` and the pyspnego differential. Cargo features unify: a crate in your
-# build that enables this feature turns those hooks on in your debug builds.
+# Internal-only. Re-exports crate internals needed by `fuzz/` targets and
+# property tests (`winrm_rs::__fuzz`). NOT part of the public API. Do not
+# enable from downstream code — any item gated by this feature may change or
+# disappear without a SemVer bump.
+#
+# Lab debug environment hooks (`SSLKEYLOGFILE`, `CREDSSP_DUMP`,
+# `CREDSSP_DEBUG`, `CREDSSP_FIXED_CC`, `CREDSSP_FIXED_RSK`,
+# `CREDSSP_FIXED_NONCE`) are NOT controlled by this feature (which Cargo
+# unifies across the dependency graph): they exist only in debug builds
+# compiled with `RUSTFLAGS="--cfg winrm_internal_debug"`.
 __internal = []
 
 [dependencies]
@@ -77,10 +88,17 @@ idna = "1.1"
 # it is now built with the library too.
 quick-xml = { version = "0.42", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# Direct binding to `gss_acquire_cred_with_password` (RFC 5588) for
+# per-client password-based Kerberos without external `kinit` or
+# `KRB5CCNAME`. Already a transitive dependency of `cross-krb5` on Unix.
+libgssapi = { version = "0.11", default-features = false, optional = true }
+
 
 [lints.rust]
 unsafe_code = "forbid"
 unreachable_pub = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(winrm_internal_debug)'] }
 
 [lints.clippy]
 # The whole pedantic group (145 lints with clippy 1.100), at a lower priority

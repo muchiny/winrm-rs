@@ -6,9 +6,7 @@
 //! of `(length, offset)` security buffers, and an offset that points past the
 //! end of the message is a wire-format bug the unit tests would not notice.
 //!
-//! `timestamp` is always `Some` so the builder never reads the system clock;
-//! set `CREDSSP_FIXED_CC` in the environment to also pin the client challenge
-//! and make runs fully reproducible.
+//! `timestamp` is always `Some` so the builder never reads the system clock.
 #![no_main]
 
 use arbitrary::Arbitrary;

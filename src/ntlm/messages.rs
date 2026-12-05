@@ -414,10 +414,10 @@ struct AuthenticateInput<'a> {
 /// The 8-byte client challenge, from the CSPRNG.
 ///
 /// `CREDSSP_FIXED_CC` pins it for deterministic CredSSP tests. It is honoured
-/// only for CredSSP handshakes in debug builds with the `credssp` and internal
-/// `__internal` features.
+/// only for CredSSP handshakes in debug builds with the `credssp` feature and
+/// `--cfg winrm_internal_debug`.
 fn client_challenge(allow_credssp_debug_hooks: bool) -> [u8; 8] {
-    #[cfg(all(debug_assertions, feature = "credssp", feature = "__internal"))]
+    #[cfg(all(debug_assertions, feature = "credssp", winrm_internal_debug))]
     if allow_credssp_debug_hooks
         && let Some(fixed) = std::env::var("CREDSSP_FIXED_CC")
             .ok()
@@ -425,7 +425,7 @@ fn client_challenge(allow_credssp_debug_hooks: bool) -> [u8; 8] {
     {
         return fixed;
     }
-    #[cfg(not(all(debug_assertions, feature = "credssp", feature = "__internal")))]
+    #[cfg(not(all(debug_assertions, feature = "credssp", winrm_internal_debug)))]
     let _ = allow_credssp_debug_hooks;
     rand::random()
 }
@@ -435,15 +435,15 @@ fn client_challenge(allow_credssp_debug_hooks: bool) -> [u8; 8] {
 /// (`NEGOTIATE_KEY_EXCH`).
 ///
 /// `CREDSSP_FIXED_RSK` pins the key for deterministic CredSSP tests. It is
-/// honoured only for CredSSP handshakes in debug builds with the `credssp` and
-/// internal `__internal` features; every other build and every non-CredSSP
-/// handshake reads the key from the operating system, not from the thread-local
-/// generator (see `random_session_key`).
+/// honoured only for CredSSP handshakes in debug builds with the `credssp`
+/// feature and `--cfg winrm_internal_debug`; every other build and every
+/// non-CredSSP handshake reads the key from the operating system, not from the
+/// thread-local generator (see `random_session_key`).
 fn exchanged_session_key(
     key_exchange_key: &[u8; 16],
     allow_credssp_debug_hooks: bool,
 ) -> Result<(Zeroizing<[u8; 16]>, Vec<u8>), NtlmError> {
-    #[cfg(all(debug_assertions, feature = "credssp", feature = "__internal"))]
+    #[cfg(all(debug_assertions, feature = "credssp", winrm_internal_debug))]
     let fixed = if allow_credssp_debug_hooks {
         std::env::var("CREDSSP_FIXED_RSK")
             .ok()
@@ -451,7 +451,7 @@ fn exchanged_session_key(
     } else {
         None
     };
-    #[cfg(not(all(debug_assertions, feature = "credssp", feature = "__internal")))]
+    #[cfg(not(all(debug_assertions, feature = "credssp", winrm_internal_debug)))]
     let fixed: Option<[u8; 16]> = {
         let _ = allow_credssp_debug_hooks;
         None
@@ -643,9 +643,9 @@ fn create_authenticate_message_full(
         msg[mic_pos..mic_pos + 16].copy_from_slice(&mic);
 
         // CREDSSP_DEBUG dumps every secret in the handshake to stderr. It is
-        // compiled in only for debug builds with the `credssp` and internal
-        // `__internal` features, and only fires for CredSSP handshakes.
-        #[cfg(all(debug_assertions, feature = "credssp", feature = "__internal"))]
+        // compiled in only for debug builds with the `credssp` feature and
+        // `--cfg winrm_internal_debug`, and only fires for CredSSP handshakes.
+        #[cfg(all(debug_assertions, feature = "credssp", winrm_internal_debug))]
         if input.allow_credssp_debug_hooks && std::env::var("CREDSSP_DEBUG").is_ok() {
             eprintln!("[CREDSSP_DEBUG] type1 ({}B): {}", type1.len(), hex(type1));
             eprintln!("[CREDSSP_DEBUG] type2 ({}B): {}", type2.len(), hex(type2));

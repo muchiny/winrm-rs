@@ -3,8 +3,8 @@
 # Driver for the libFuzzer targets in `fuzz/`.
 #
 # Wraps `cargo +nightly fuzz` with this repo's conventions: the right
-# dictionary and seed corpus per target, an RSS cap that keeps a WSL2 VM
-# alive, and a pinned client challenge so Type 3 runs are reproducible.
+# dictionary and seed corpus per target, and an RSS cap that keeps a WSL2 VM
+# alive.
 #
 #   scripts/fuzz.sh list                    # targets and their dictionaries
 #   scripts/fuzz.sh build                   # compile every target
@@ -35,11 +35,6 @@ FUZZ_SANITIZER="${FUZZ_SANITIZER:-address}"
 FUZZ_MAX_LEN="${FUZZ_MAX_LEN:-8192}"
 FUZZ_TIMEOUT="${FUZZ_TIMEOUT:-}"
 FUZZ_LEN_CONTROL="${FUZZ_LEN_CONTROL:-}"
-
-# `create_authenticate_message_full` reads this in debug-assertion builds and
-# uses it instead of the CSPRNG for the client challenge. Fuzz builds keep
-# debug assertions on, so setting it makes every Type 3 run reproducible.
-export CREDSSP_FIXED_CC="${CREDSSP_FIXED_CC:-0011223344556677}"
 
 # target:dictionary
 TARGETS=(

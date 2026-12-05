@@ -48,7 +48,7 @@
 //! |--------|-------------|-------|
 //! | HTTP Basic | [`AuthMethod::Basic`] | Credentials sent base64-encoded per request. Use only over HTTPS with a verified certificate: refused with `accept_invalid_certs` over HTTPS, and over plain HTTP unless `encryption` is [`EncryptionMode::Never`]. |
 //! | `NTLMv2` | [`AuthMethod::Ntlm`] | Three-step handshake (negotiate / challenge / authenticate). Default. Authenticates the client only: over plain HTTP the handshake can be relayed, or recorded to guess the password offline (sealing protects the bodies, not the handshake); on untrusted networks use HTTPS with certificate validation (channel binding) or Kerberos. See [`WinrmConfig`] (Security). |
-//! | Kerberos | [`AuthMethod::Kerberos`] | Raw Kerberos GSS-API tokens (not SPNEGO) under the `Negotiate` HTTP scheme, via the system Kerberos library. Messages sealed with the Kerberos context over HTTP, and over HTTPS with [`WinrmConfig::accept_invalid_certs`] (see [`EncryptionMode`]); over HTTPS, channel binding to the probe's certificate, pinned for the connection's life. Requires `kerberos` feature + `kinit`. Windows clients: SSPI path built by the `kerberos-windows` CI job, not tested live; `EncryptionMode::Never` is the way back. |
+//! | Kerberos | [`AuthMethod::Kerberos`] | Raw Kerberos GSS-API tokens (not SPNEGO) under the `Negotiate` HTTP scheme, via the system Kerberos library. Messages sealed with the Kerberos context over HTTP, and over HTTPS with [`WinrmConfig::accept_invalid_certs`] (see [`EncryptionMode`]); over HTTPS, channel binding to the probe's certificate, pinned for the connection's life. Requires the `kerberos` feature and either a ticket cache (`kinit` / SSPI, optionally picking a principal with [`WinrmClientBuilder::kerberos_principal`]) or direct Unix password acquisition via [`WinrmClientBuilder::kerberos_password_auth`]. Windows clients: SSPI path built by the `kerberos-windows` CI job, not tested live; `EncryptionMode::Never` is the way back. |
 //! | Certificate | [`AuthMethod::Certificate`] | TLS client certificate; requires `use_tls = true` (building the client fails with [`WinrmError::Config`] otherwise). Set `client_cert_pem` and `client_key_pem` on config. |
 //! | `CredSSP` | [`AuthMethod::CredSsp`] | Delegates the user's credentials to the host (double hop), using Kerberos inside SPNEGO when combined with `kerberos` and a local ticket is available, otherwise `NTLMv2`. Requires the `credssp` feature and `use_tls = true` with a verified certificate: it refuses [`WinrmConfig::accept_invalid_certs`], so pin the certificate or add a root. |
 //! | Negotiate | [`AuthMethod::Negotiate`] | Heterogeneous-fleet auth: selects Kerberos when the `kerberos` feature is enabled and a local ticket for `HTTP/<host>` is available, otherwise falls back pre-wire to `NTLMv2` with the same sealing, CBT, and pinning guarantees (no post-wire downgrade). |
@@ -124,6 +124,10 @@
 //!
 //! # Cargo features
 //!
+//! - **`blocking`** -- Enables the synchronous [`blocking`] module
+//!   ([`blocking::BlockingClient`], [`blocking::BlockingShell`],
+//!   [`blocking::BlockingCommandStream`]) backed by a shared internal
+//!   single-threaded Tokio runtime.
 //! - **`kerberos`** -- Enables Kerberos authentication via `cross-krb5`.
 //! - **`credssp`** -- Enables `CredSSP` authentication for double-hop
 //!   delegation (negotiates Kerberos inside SPNEGO when combined with
@@ -200,6 +204,8 @@
 #[cfg(feature = "credssp")]
 mod asn1;
 mod auth;
+#[cfg(feature = "blocking")]
+pub mod blocking;
 mod builder;
 mod client;
 mod command;

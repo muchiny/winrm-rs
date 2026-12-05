@@ -126,14 +126,189 @@ pub(super) struct KerberosConfig {
     max_response_bytes: usize,
     kdc_timeout: Duration,
     kdc_slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "kerberos")]
+    client_principal: Option<String>,
+    #[cfg(all(feature = "kerberos", unix))]
+    client_password: Option<Arc<Zeroizing<String>>>,
+}
+
+const MAX_KERBEROS_PRINCIPAL_LEN: usize = 512;
+
+/// Validated Kerberos client-credential options extracted during client build.
+struct ResolvedKerberos {
+    #[cfg(feature = "kerberos")]
+    principal: Option<String>,
+    #[cfg(all(feature = "kerberos", unix))]
+    password_auth: bool,
+}
+
+fn validate_kerberos_principal(principal: &str) -> Result<(), WinrmError> {
+    if principal.is_empty()
+        || principal.len() > MAX_KERBEROS_PRINCIPAL_LEN
+        || principal
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(WinrmError::Config(
+            "kerberos_principal must be non-empty, at most 512 bytes, and contain no whitespace \
+             or control characters"
+                .into(),
+        ));
+    }
+    if principal.contains('\\') || principal.contains('/') {
+        return Err(WinrmError::Config(
+            "kerberos_principal must be a single-component `user` or `user@REALM` without `\\` \
+             or `/`"
+                .into(),
+        ));
+    }
+    if let Some((local, realm)) = principal.split_once('@')
+        && (local.is_empty() || realm.is_empty() || realm.contains('@'))
+    {
+        return Err(WinrmError::Config(
+            "kerberos_principal must have the form `user` or `user@REALM` with non-empty user \
+             and realm parts"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn derive_kerberos_principal(
+    explicit: Option<&str>,
+    username: &str,
+    domain: &str,
+) -> Result<String, WinrmError> {
+    if let Some(principal) = explicit {
+        return Ok(principal.to_string());
+    }
+    if username.is_empty() {
+        return Err(WinrmError::Config(
+            "kerberos_password_auth requires a client principal (set kerberos_principal or \
+             WinrmCredentials::username)"
+                .into(),
+        ));
+    }
+    if username.contains('\\') {
+        return Err(WinrmError::Config(
+            "kerberos_password_auth cannot derive a Kerberos principal from `DOMAIN\\user` \
+             syntax; pass an explicit kerberos_principal(\"user@REALM\") instead"
+                .into(),
+        ));
+    }
+    let derived = if username.contains('@') || domain.is_empty() {
+        username.to_string()
+    } else {
+        if domain.contains('@') {
+            return Err(WinrmError::Config(
+                "kerberos_password_auth: WinrmCredentials::domain must not contain `@`".into(),
+            ));
+        }
+        format!("{username}@{}", domain.to_ascii_uppercase())
+    };
+    validate_kerberos_principal(&derived).map_err(|_| {
+        WinrmError::Config(
+            "kerberos_password_auth: derived Kerberos principal is invalid (must form `user` or \
+             `user@REALM` with no whitespace, control characters, `\\`, or `/`, at most 512 bytes)"
+                .into(),
+        )
+    })?;
+    Ok(derived)
+}
+
+fn resolve_kerberos_options(
+    config: &WinrmConfig,
+    credentials: &WinrmCredentials,
+    opts: &TransportOptions,
+) -> Result<ResolvedKerberos, WinrmError> {
+    let explicit = opts.kerberos_principal.as_deref();
+    if let Some(principal) = explicit {
+        validate_kerberos_principal(principal)?;
+        if !cfg!(feature = "kerberos") {
+            return Err(WinrmError::Config(
+                "kerberos_principal requires the `kerberos` cargo feature".into(),
+            ));
+        }
+        if !matches!(
+            config.auth_method,
+            AuthMethod::Kerberos | AuthMethod::Negotiate | AuthMethod::CredSsp
+        ) {
+            return Err(WinrmError::Config(
+                "kerberos_principal only applies to AuthMethod::Kerberos, \
+                 AuthMethod::Negotiate, or AuthMethod::CredSsp"
+                    .into(),
+            ));
+        }
+    }
+    if opts.kerberos_password_auth {
+        if !cfg!(feature = "kerberos") {
+            return Err(WinrmError::Config(
+                "kerberos_password_auth requires the `kerberos` cargo feature".into(),
+            ));
+        }
+        if !cfg!(unix) {
+            return Err(WinrmError::Config(
+                "kerberos_password_auth is only supported on Unix (GSS-API RFC 5588); Windows \
+                 SSPI does not support password-based Kerberos acquisition through cross-krb5"
+                    .into(),
+            ));
+        }
+        if !matches!(
+            config.auth_method,
+            AuthMethod::Kerberos | AuthMethod::Negotiate | AuthMethod::CredSsp
+        ) {
+            return Err(WinrmError::Config(
+                "kerberos_password_auth only applies to AuthMethod::Kerberos, \
+                 AuthMethod::Negotiate, or AuthMethod::CredSsp"
+                    .into(),
+            ));
+        }
+        let pw = credentials.password.expose_secret();
+        if pw.is_empty() {
+            return Err(WinrmError::Config(
+                "kerberos_password_auth requires a non-empty password in WinrmCredentials".into(),
+            ));
+        }
+        if pw.contains('\0') {
+            return Err(WinrmError::Config(
+                "kerberos_password_auth does not support passwords containing NUL bytes".into(),
+            ));
+        }
+    }
+    let principal = if opts.kerberos_password_auth {
+        Some(derive_kerberos_principal(
+            explicit,
+            &credentials.username,
+            &credentials.domain,
+        )?)
+    } else {
+        explicit.map(str::to_string)
+    };
+    #[cfg(not(feature = "kerberos"))]
+    let _ = principal;
+    Ok(ResolvedKerberos {
+        #[cfg(feature = "kerberos")]
+        principal,
+        #[cfg(all(feature = "kerberos", unix))]
+        password_auth: opts.kerberos_password_auth,
+    })
 }
 
 impl KerberosConfig {
-    fn from_config(config: &WinrmConfig, max_response_bytes: usize) -> Self {
+    fn from_config(
+        config: &WinrmConfig,
+        max_response_bytes: usize,
+        #[cfg(feature = "kerberos")] client_principal: Option<String>,
+        #[cfg(all(feature = "kerberos", unix))] client_password: Option<Arc<Zeroizing<String>>>,
+    ) -> Self {
         Self {
             max_response_bytes,
             kdc_timeout: Duration::from_secs(config.operation_timeout_secs.saturating_add(10)),
             kdc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_KDC_IN_FLIGHT)),
+            #[cfg(feature = "kerberos")]
+            client_principal,
+            #[cfg(all(feature = "kerberos", unix))]
+            client_password,
         }
     }
 }
@@ -167,10 +342,14 @@ impl PreparedAuth {
     pub(super) fn build(
         config: &WinrmConfig,
         credentials: WinrmCredentials,
-        workstation: Option<Vec<u8>>,
+        opts: &TransportOptions,
         #[cfg(feature = "credssp")] credssp_tls: Option<Arc<CredSspTls>>,
         #[cfg(feature = "credssp")] credssp_dial: Arc<proxy::CredSspDial>,
     ) -> Result<Self, WinrmError> {
+        let resolved_krb = resolve_kerberos_options(config, &credentials, opts)?;
+        #[cfg(not(feature = "kerberos"))]
+        let _ = resolved_krb;
+        let workstation = opts.workstation.clone();
         let cap = max_response_bytes(config);
         match config.auth_method {
             AuthMethod::Basic => Ok(Self::Basic(BasicAuth::new(
@@ -183,7 +362,9 @@ impl PreparedAuth {
             })),
             AuthMethod::Ntlm => Ok(Self::Ntlm(NtlmAuth {
                 username: credentials.username,
-                password: Zeroizing::new(credentials.password.expose_secret().to_string()),
+                password: Arc::new(Zeroizing::new(
+                    credentials.password.expose_secret().to_string(),
+                )),
                 domain: credentials.domain,
                 max_response_bytes: cap,
                 workstation,
@@ -191,27 +372,55 @@ impl PreparedAuth {
             #[cfg(not(feature = "kerberos"))]
             AuthMethod::Negotiate => Ok(Self::Ntlm(NtlmAuth {
                 username: credentials.username,
-                password: Zeroizing::new(credentials.password.expose_secret().to_string()),
+                password: Arc::new(Zeroizing::new(
+                    credentials.password.expose_secret().to_string(),
+                )),
                 domain: credentials.domain,
                 max_response_bytes: cap,
                 workstation,
             })),
-            AuthMethod::Kerberos => Ok(Self::Kerberos(KerberosConfig::from_config(config, cap))),
+            AuthMethod::Kerberos => Ok(Self::Kerberos(KerberosConfig::from_config(
+                config,
+                cap,
+                #[cfg(feature = "kerberos")]
+                resolved_krb.principal,
+                #[cfg(all(feature = "kerberos", unix))]
+                resolved_krb.password_auth.then(|| {
+                    Arc::new(Zeroizing::new(
+                        credentials.password.expose_secret().to_string(),
+                    ))
+                }),
+            ))),
             #[cfg(feature = "kerberos")]
-            AuthMethod::Negotiate => Ok(Self::Negotiate {
-                ntlm: NtlmAuth {
-                    username: credentials.username,
-                    password: Zeroizing::new(credentials.password.expose_secret().to_string()),
-                    domain: credentials.domain,
-                    max_response_bytes: cap,
-                    workstation,
-                },
-                kerberos: KerberosConfig::from_config(config, cap),
-            }),
+            AuthMethod::Negotiate => {
+                let password = Arc::new(Zeroizing::new(
+                    credentials.password.expose_secret().to_string(),
+                ));
+                #[cfg(unix)]
+                let krb_password = resolved_krb.password_auth.then(|| Arc::clone(&password));
+                Ok(Self::Negotiate {
+                    ntlm: NtlmAuth {
+                        username: credentials.username,
+                        password,
+                        domain: credentials.domain,
+                        max_response_bytes: cap,
+                        workstation,
+                    },
+                    kerberos: KerberosConfig::from_config(
+                        config,
+                        cap,
+                        resolved_krb.principal,
+                        #[cfg(unix)]
+                        krb_password,
+                    ),
+                })
+            }
             #[cfg(feature = "credssp")]
             AuthMethod::CredSsp => Ok(Self::CredSsp(CredSspAuth {
                 username: credentials.username,
-                password: Zeroizing::new(credentials.password.expose_secret().to_string()),
+                password: Arc::new(Zeroizing::new(
+                    credentials.password.expose_secret().to_string(),
+                )),
                 domain: credentials.domain,
                 tls: credssp_tls.ok_or_else(|| {
                     WinrmError::Config("CredSSP requires HTTPS (set use_tls = true)".into())
@@ -222,6 +431,10 @@ impl PreparedAuth {
                 kdc_timeout: Duration::from_secs(config.operation_timeout_secs.saturating_add(10)),
                 #[cfg(feature = "kerberos")]
                 kdc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_KDC_IN_FLIGHT)),
+                #[cfg(feature = "kerberos")]
+                kerberos_principal: resolved_krb.principal,
+                #[cfg(all(feature = "kerberos", unix))]
+                kerberos_password_auth: resolved_krb.password_auth,
             })),
             #[cfg(not(feature = "credssp"))]
             AuthMethod::CredSsp => Ok(Self::CredSspUnavailable),
@@ -298,6 +511,10 @@ impl PreparedAuth {
         };
         Ok(KerberosAuth {
             service_principal: format!("HTTP/{host}"),
+            #[cfg(feature = "kerberos")]
+            client_principal: cfg.client_principal.clone(),
+            #[cfg(all(feature = "kerberos", unix))]
+            client_password: cfg.client_password.as_ref().map(Arc::clone),
             max_response_bytes: cfg.max_response_bytes,
             kdc_timeout: cfg.kdc_timeout,
             kdc_slots: Arc::clone(&cfg.kdc_slots),
@@ -560,6 +777,36 @@ pub(super) fn warn_unverified_tls(
              (danger_accept_invalid_proxy_certs=true): whoever answers on the proxy leg \
              receives the proxy credentials, and with use_tls = false every request — TEST \
              USE ONLY; add the proxy's CA with add_root_certificates_pem"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kerberos_principal_length_boundary_and_derivation() {
+        let exact_max = "a".repeat(MAX_KERBEROS_PRINCIPAL_LEN);
+        validate_kerberos_principal(&exact_max).unwrap();
+        let over_max = "a".repeat(MAX_KERBEROS_PRINCIPAL_LEN + 1);
+        assert!(validate_kerberos_principal(&over_max).is_err());
+
+        assert_eq!(
+            derive_kerberos_principal(Some("exp@REALM"), "ignored", "ignored").unwrap(),
+            "exp@REALM"
+        );
+        assert_eq!(
+            derive_kerberos_principal(None, "alice@corp.local", "OTHER").unwrap(),
+            "alice@corp.local"
+        );
+        assert_eq!(
+            derive_kerberos_principal(None, "alice", "").unwrap(),
+            "alice"
+        );
+        assert_eq!(
+            derive_kerberos_principal(None, "alice", "corp.local").unwrap(),
+            "alice@CORP.LOCAL"
         );
     }
 }

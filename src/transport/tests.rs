@@ -5983,7 +5983,7 @@ async fn sealing_handshake_is_bounded_as_a_whole() {
             &url,
             ConnKind::Sealed,
             Duration::from_secs(1),
-            false,
+            DedicatedAuthMode::Default,
         )
         .await
         .err()

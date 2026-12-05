@@ -27,8 +27,8 @@ additional_cargo_args = [
 ]
 
 # Mutants no test of the mutation run can catch, each with its reason. The
-# run is `cargo test --lib` on Linux with the features `credssp` and
-# `kerberos` (.github/workflows/mutants.yml). A regex is matched against the
+# run is `cargo test --lib` on Linux with the features `credssp`, `kerberos`,
+# and `blocking` (.github/workflows/mutants.yml). A regex is matched against the
 # name `cargo mutants --list` prints. One written with a line number stops
 # matching when the code above it moves: the mutant then comes back as
 # missed, and the entry is to be updated or dropped.
@@ -47,7 +47,7 @@ exclude_re = [
     # in front of SIGN or VERSION joins two of the three flags, which have
     # no bit in common, before the `|`. (In front of SEAL it applies to the
     # echoed flags, and is caught.)
-    '^src/ntlm/messages\.rs:(757|758):13: replace \| with \^ in create_authenticate_message_credssp$',
+    '^src/ntlm/messages\.rs:(777|778):13: replace \| with \^ in create_authenticate_message_credssp$',
     # `(value << 8) | byte`: the low eight bits of the shifted value are
     # zero, so `^` puts the byte there just as `|` does.
     '^src/asn1\.rs:\d+:\d+: replace \| with \^ in (decode_length|decode_integer)$',
@@ -57,20 +57,20 @@ exclude_re = [
     # `use_tls` is already `true` in `WinrmConfig::default()`.
     '^src/config\.rs:\d+:\d+: delete field use_tls from struct Self expression in WinrmConfig::https$',
     # Differs for a connection idle for 60 s to the nanosecond.
-    '^src/transport\.rs:\d+:\d+: replace < with <= in HttpTransport::take_conn$',
+    '^src/transport/pool\.rs:\d+:\d+: replace < with <= in ConnPool::take_conn$',
 
     # --- Code the mutation run does not compile, or never reaches. ---
 
     # The stub of a build without `kerberos`.
     '^src/transport\.rs:\d+:\d+: replace HttpTransport::send_plain_body -> std::future::Ready<',
     # `!cfg!(feature = "kerberos")` is `false` with the feature.
-    '^src/transport\.rs:\d+:\d+: replace match guard !cfg!\(feature = "kerberos"\) with false in Route::for_config$',
-    # Lab tooling of debug builds with `__internal` (SSLKEYLOGFILE,
-    # CREDSSP_DUMP): no release has it.
+    '^src/transport/routing\.rs:\d+:\d+: replace match guard !cfg!\(feature = "kerberos"\) with false in Route::for_config$',
+    # Lab tooling of debug builds with `--cfg winrm_internal_debug`
+    # (SSLKEYLOGFILE, CREDSSP_DUMP): never compiled into normal or release builds.
     '^src/auth/credssp/tls\.rs:\d+:\d+: replace apply_debug_key_log with \(\)$',
-    '^src/auth/credssp/handshake\.rs:111:\d+: replace && with \|\| in exchange$',
+    '^src/auth/credssp/handshake\.rs:\d+:\d+: replace && with \|\| in exchange$',
     # The `#[cfg(windows)]` branch (COMPUTERNAME).
-    '^src/ntlm/messages\.rs:842:16: delete ! in workstation$',
+    '^src/ntlm/messages\.rs:863:16: delete ! in workstation$',
     # `env_var` answers `None` in a unit-test build, so that the tests do not
     # depend on the proxy variables of the machine: there, a body that is
     # `None` changes nothing, and the comparison after the early return is
@@ -87,12 +87,14 @@ exclude_re = [
     # without a ticket is tested and stays in the run: the token layout
     # (`wire::`), `server_token`, the probe, `send_plain_body`,
     # `check_pinned_certificate`.
-    '^src/auth/kerberos\.rs:\d+:\d+: .*\bKerberosSession::(seal_body|wrap_parts|unseal_body)\b',
-    # `establish` reads the answer to the AP-REQ on these two lines; what it
-    # does before it asks for a ticket stays in the run.
-    '^src/auth/kerberos\.rs:(609|617):\d+: .* in KerberosAuth::establish$',
-    # Its first statement asks for a ticket.
+    '^src/auth/kerberos\.rs:\d+:\d+: .*\bKerberosSession::(seal_body|wrap_parts|unseal_body|wrap_raw|unwrap_raw)\b',
+    # `establish_with_initial` reads the answer to the AP-REQ on these two
+    # lines; what it does before it asks for a ticket stays in the run.
+    '^src/auth/kerberos\.rs:(873|881):\d+: .* in KerberosAuth::establish_with_initial$',
+    # Post-ticket HTTP exchanges (only reachable once a KDC issues a ticket;
+    # covered by `tests/kerberos_kdc.rs`).
     '^src/auth/kerberos\.rs:\d+:\d+: .*<impl AuthTransport for KerberosAuth>::send_authenticated\b',
+    '^src/auth/kerberos\.rs:\d+:\d+: .*\bKerberosAuth::(send_authenticated_with_initial|send_initiated)\b',
     # Only a Kerberos session answers `true`.
-    '^src/transport\.rs:\d+:\d+: replace Sealer::binds_answers_by_relates_to -> bool with false$',
+    '^src/transport/pool\.rs:\d+:\d+: replace Sealer::binds_answers_by_relates_to -> bool with false$',
 ]

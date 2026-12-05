@@ -136,7 +136,7 @@ async fn exchange(
             ),
         });
     }
-    #[cfg(all(debug_assertions, feature = "__internal"))]
+    #[cfg(all(debug_assertions, winrm_internal_debug))]
     if matches!(round, Round::Authenticate) && std::env::var("CREDSSP_DUMP").is_ok() {
         eprintln!(
             "[CREDSSP_DUMP] step6 response status={} headers={:?}",
@@ -384,9 +384,9 @@ pub(crate) fn subject_public_key(cert_der: &[u8]) -> Result<Vec<u8>, WinrmError>
 /// The nonce of `pubKeyAuth`, from the CSPRNG.
 ///
 /// `CREDSSP_FIXED_NONCE` pins it for deterministic tests. It is honoured
-/// only in debug builds with the internal `__internal` feature.
+/// only in debug builds compiled with `--cfg winrm_internal_debug`.
 fn client_nonce() -> [u8; 32] {
-    #[cfg(all(debug_assertions, feature = "__internal"))]
+    #[cfg(all(debug_assertions, winrm_internal_debug))]
     if let Some(fixed) = std::env::var("CREDSSP_FIXED_NONCE")
         .ok()
         .and_then(|s| crate::ntlm::crypto::parse_fixed_hex::<32>(&s))
@@ -437,7 +437,7 @@ fn client_proof(
         let (type3, session_key) = ntlm::create_authenticate_message_credssp(
             challenge,
             &auth.username,
-            &auth.password,
+            auth.password.as_str(),
             &auth.domain,
             spn,
             type1,
@@ -468,8 +468,8 @@ fn client_proof(
     );
     // CREDSSP_DUMP dumps every value of the proof (nonce, public key, hash,
     // sealed pubKeyAuth) to stderr. It is compiled in only for debug builds
-    // with the internal `__internal` feature.
-    #[cfg(all(debug_assertions, feature = "__internal"))]
+    // compiled with `--cfg winrm_internal_debug`.
+    #[cfg(all(debug_assertions, winrm_internal_debug))]
     if std::env::var("CREDSSP_DUMP").is_ok() {
         use crate::ntlm::crypto::hex;
         eprintln!(
@@ -600,7 +600,8 @@ fn kerberos_delegation(
     auth: &CredSspAuth,
     session: &mut crate::auth::kerberos::KerberosSession,
 ) -> Result<Vec<u8>, WinrmError> {
-    let ts_creds = asn1::encode_ts_credentials(&auth.domain, &auth.username, &auth.password);
+    let ts_creds =
+        asn1::encode_ts_credentials(&auth.domain, &auth.username, auth.password.as_str());
     let sealed = session.wrap_raw(&ts_creds)?;
     Ok(asn1::encode_ts_request(
         CREDSSP_VERSION,
@@ -710,7 +711,8 @@ async fn authenticate_ntlm(
 /// carries them is posted, which can last as long as the WS-Man operation
 /// (`operation_timeout_secs`).
 fn delegation(auth: &CredSspAuth, session: &mut SealingSession) -> Result<Vec<u8>, WinrmError> {
-    let ts_creds = asn1::encode_ts_credentials(&auth.domain, &auth.username, &auth.password);
+    let ts_creds =
+        asn1::encode_ts_credentials(&auth.domain, &auth.username, auth.password.as_str());
     let sealed = session.seal(&ts_creds).map_err(WinrmError::Ntlm)?;
     Ok(asn1::encode_ts_request(
         CREDSSP_VERSION,
@@ -731,12 +733,17 @@ pub(super) async fn try_initiate_kerberos(
     let spn = endpoint.spn();
     let krb = crate::auth::kerberos::KerberosAuth {
         service_principal: spn.clone(),
+        client_principal: auth.kerberos_principal.clone(),
+        #[cfg(unix)]
+        client_password: auth
+            .kerberos_password_auth
+            .then(|| std::sync::Arc::clone(&auth.password)),
         max_response_bytes: auth.opts.max_response_bytes,
         kdc_timeout: auth.kdc_timeout,
         kdc_slots: std::sync::Arc::clone(&auth.kdc_slots),
     };
     match krb.try_initiate(None).await? {
-        crate::auth::kerberos::KerberosInit::Ready { pending, token } => Ok(Some((pending, token))),
+        crate::auth::kerberos::KerberosInit::Ready(init) => Ok(Some((init.pending, init.token))),
         crate::auth::kerberos::KerberosInit::Unavailable(reason) => {
             tracing::debug!(
                 spn = %spn,
@@ -767,7 +774,7 @@ pub(super) async fn authenticate(
     let mut inner = build_inner_openssl_tls(&auth.tls.inner)?;
     inner_tls_handshake(conn, &mut inner, body_for_auth).await?;
     let inner_cert_der = inner.peer_cert_der()?;
-    #[cfg(all(debug_assertions, feature = "__internal"))]
+    #[cfg(all(debug_assertions, winrm_internal_debug))]
     if std::env::var("CREDSSP_DUMP").is_ok() {
         eprintln!(
             "[CREDSSP_DUMP] inner_cert_der: {}",
@@ -1080,11 +1087,13 @@ mod tests {
     }
 
     /// The nonce of `pubKeyAuth` comes from the CSPRNG: two of them differ.
-    /// `CREDSSP_FIXED_NONCE` pins it in a debug build with `__internal`; the
-    /// test has nothing to check then.
+    /// `CREDSSP_FIXED_NONCE` pins it only in a debug build with
+    /// `--cfg winrm_internal_debug`; the test has nothing to check then.
     #[test]
     fn client_nonces_differ() {
-        if std::env::var_os("CREDSSP_FIXED_NONCE").is_some() {
+        if cfg!(all(debug_assertions, winrm_internal_debug))
+            && std::env::var_os("CREDSSP_FIXED_NONCE").is_some()
+        {
             return;
         }
         assert_ne!(client_nonce(), client_nonce());

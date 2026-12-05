@@ -13,10 +13,11 @@ use crate::error::WinrmError;
 
 /// Export the outer TLS session keys to the file named by `SSLKEYLOGFILE`.
 ///
-/// This exists only in debug builds that enable the internal `__internal`
-/// feature, for packet-capture work on the lab. Every other build leaves the
-/// configuration untouched and ignores the variable.
-#[cfg(all(debug_assertions, feature = "__internal"))]
+/// This exists only in debug builds compiled with
+/// `RUSTFLAGS="--cfg winrm_internal_debug"`, for packet-capture work on the
+/// lab. Every other build leaves the configuration untouched and ignores the
+/// variable.
+#[cfg(all(debug_assertions, winrm_internal_debug))]
 fn apply_debug_key_log(cfg: &mut rustls::ClientConfig) {
     if std::env::var_os("SSLKEYLOGFILE").is_some() {
         cfg.key_log = Arc::new(rustls::KeyLogFile::new());
@@ -24,8 +25,8 @@ fn apply_debug_key_log(cfg: &mut rustls::ClientConfig) {
 }
 
 /// Leaves the configuration untouched: the `SSLKEYLOGFILE` hook exists only in
-/// debug builds that enable the internal `__internal` feature.
-#[cfg(not(all(debug_assertions, feature = "__internal")))]
+/// debug builds compiled with `--cfg winrm_internal_debug`.
+#[cfg(not(all(debug_assertions, winrm_internal_debug)))]
 fn apply_debug_key_log(_cfg: &mut rustls::ClientConfig) {}
 
 /// Largest plaintext message accepted from the inner CredSSP TLS channel.

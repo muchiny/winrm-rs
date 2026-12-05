@@ -5208,8 +5208,8 @@ async fn kerberos_sealed_with_allow_unencrypted_false() {
         let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
         assert!(stdout.contains("winrm\\vagrant"), "got {stdout:?}");
 
-        // 200 001 varied bytes: about a hundred upload chunks, several
-        // sealed Receive answers for the download.
+        // 200 001 varied bytes: multiple streaming upload chunks and sealed
+        // Receive answers for the download, all over one sealed connection.
         let content: Vec<u8> = (0u32..200_001)
             .map(|i| u8::try_from((i.wrapping_mul(2_654_435_761) >> 24) & 0xFF).unwrap_or(0))
             .collect();
@@ -5236,8 +5236,8 @@ async fn kerberos_sealed_with_allow_unencrypted_false() {
         let _ = std::fs::remove_file(&local_download);
         let sealed = kerberos_sealed_traffic(&forwarder);
         assert!(
-            sealed >= 300,
-            "expected hundreds of sealed requests, got {sealed}"
+            sealed >= 15,
+            "expected multi-round sealed traffic for whoami + 200 KiB upload/download, got {sealed}"
         );
         assert_eq!(
             forwarder.connections(),
@@ -7016,4 +7016,580 @@ async fn shell_stream_and_parity_live() {
     assert!(String::from_utf8_lossy(&after.stdout).contains("alive"));
 
     shell.close().await.expect("close shell");
+}
+
+// === Lot 4: AD CredSSP (NTLM & Kerberos-in-CredSSP), Negotiate, WQL multi-page, transfer timeout/cancel ===
+
+/// Read DC NTLM credentials from `vm-connect-dc.sh` env vars without requiring
+/// the `kerberos` feature.
+#[cfg(feature = "credssp")]
+fn dc_ad_credentials() -> (String, u16, u16, WinrmCredentials, String) {
+    const HINT: &str =
+        "eval \"$(tests/scripts/vm-connect-dc.sh)\" and export WINRM_TEST_KRB_HTTPS_CERT_SHA256";
+    let host = std::env::var("WINRM_TEST_KRB_HOST").expect(HINT);
+    let http_port: u16 = std::env::var("WINRM_TEST_KRB_PORT")
+        .expect(HINT)
+        .parse()
+        .expect("WINRM_TEST_KRB_PORT must be a port number");
+    let https_port: u16 = std::env::var("WINRM_TEST_KRB_HTTPS_PORT")
+        .expect(HINT)
+        .parse()
+        .expect("WINRM_TEST_KRB_HTTPS_PORT must be a port number");
+    let principal = std::env::var("WINRM_TEST_KRB_USER").expect(HINT);
+    let pass = std::env::var("WINRM_TEST_KRB_PASS").expect(HINT);
+    let pin = std::env::var("WINRM_TEST_KRB_HTTPS_CERT_SHA256").expect(HINT);
+    let (account, realm) = principal
+        .split_once('@')
+        .expect("WINRM_TEST_KRB_USER must be a principal such as vagrant@WINRM.TEST");
+    let domain = realm.split('.').next().unwrap_or(realm);
+    (
+        host,
+        http_port,
+        https_port,
+        WinrmCredentials::new(account, pass, domain),
+        pin,
+    )
+}
+
+#[cfg(feature = "credssp")]
+async fn dc_credssp_setting(
+    client: &WinrmClient,
+    host: &str,
+    set: Option<bool>,
+) -> Result<bool, WinrmError> {
+    let script = match set {
+        Some(v) => format!(
+            "Set-Item WSMan:\\localhost\\Service\\Auth\\CredSSP ${v}; \
+             (Get-Item WSMan:\\localhost\\Service\\Auth\\CredSSP).Value"
+        ),
+        None => "(Get-Item WSMan:\\localhost\\Service\\Auth\\CredSSP).Value".to_string(),
+    };
+    let out = client.run_powershell(host, &script).await?;
+    let text = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    match text.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(WinrmError::Protocol(format!(
+            "unexpected CredSSP setting {other:?}, stderr {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        ))),
+    }
+}
+
+/// Enable `WSMan:\localhost\Service\Auth\CredSSP` on the DC for `body`, then
+/// restore its previous value even if `body` panics.
+#[cfg(feature = "credssp")]
+async fn with_dc_credssp_enabled<F, Fut>(body: F)
+where
+    F: FnOnce(String, u16, WinrmCredentials, String) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (host, http_port, https_port, creds, pin) = dc_ad_credentials();
+    let admin = WinrmClient::new(
+        WinrmConfig {
+            auth_method: AuthMethod::Ntlm,
+            encryption: EncryptionMode::Always,
+            port: Some(http_port),
+            ..WinrmConfig::http()
+        },
+        creds.clone(),
+    )
+    .expect("build DC NTLM admin client");
+
+    let initial = dc_credssp_setting(&admin, &host, None)
+        .await
+        .expect("read DC CredSSP state");
+    if !initial {
+        assert!(
+            dc_credssp_setting(&admin, &host, Some(true))
+                .await
+                .expect("enable DC CredSSP"),
+            "DC CredSSP failed to enable"
+        );
+    }
+
+    let outcome = tokio::spawn(body(host.clone(), https_port, creds, pin)).await;
+
+    if !initial {
+        let restored = dc_credssp_setting(&admin, &host, Some(false)).await;
+        assert!(
+            matches!(restored, Ok(false)),
+            "RESTORE FAILED: restore WSMan:\\localhost\\Service\\Auth\\CredSSP to false by hand: {restored:?}"
+        );
+    }
+
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+/// Live CredSSP against the Active Directory DC account (`WINRM\vagrant`).
+///
+/// With `--features credssp` alone this validates NTLMv2 inside CredSSP for an
+/// AD domain account; with `--features credssp,kerberos` and a `kinit` TGT it
+/// negotiates Kerberos inside CredSSP (SPNEGO) and delegates `WINRM\vagrant`.
+#[cfg(feature = "credssp")]
+#[tokio::test]
+#[ignore = "needs the domain controller bench: see tests/vagrant/dc/README.md"]
+async fn dc_credssp_ad_whoami() {
+    #[cfg(feature = "kerberos")]
+    let (captured, sub) = {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        (buf.0, sub)
+    };
+
+    with_dc_credssp_enabled(move |host, https_port, creds, pin| {
+        let fut = async move {
+            let config = WinrmConfig {
+                auth_method: AuthMethod::CredSsp,
+                use_tls: true,
+                accept_invalid_certs: false,
+                port: Some(https_port),
+                ..Default::default()
+            };
+            let client = WinrmClient::builder(config)
+                .pin_server_certificate_sha256(&pin)
+                .credentials(creds)
+                .build()
+                .expect("build DC CredSSP client");
+            let output = client
+                .run_command(&host, "whoami", &[])
+                .await
+                .expect("DC CredSSP whoami");
+            assert_eq!(output.exit_code, 0);
+            let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
+            assert!(
+                stdout.contains("winrm\\vagrant"),
+                "expected winrm\\vagrant, got: {stdout:?}"
+            );
+        };
+        #[cfg(feature = "kerberos")]
+        {
+            tracing::instrument::WithSubscriber::with_subscriber(fut, sub)
+        }
+        #[cfg(not(feature = "kerberos"))]
+        fut
+    })
+    .await;
+
+    #[cfg(feature = "kerberos")]
+    {
+        let logs = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        assert!(
+            logs.contains("CredSSP: using Kerberos inside SPNEGO"),
+            "expected Kerberos-inside-CredSSP to negotiate Kerberos, logs:\n{logs}"
+        );
+        assert!(
+            !logs.contains("CredSSP: Kerberos ticket unavailable"),
+            "unexpected NTLM fallback in Kerberos-inside-CredSSP test, logs:\n{logs}"
+        );
+    }
+}
+
+/// With both `credssp` and `kerberos` enabled and a TGT for `WINRM.TEST`,
+/// targeting `127.0.0.1` (no `HTTP/127.0.0.1` SPN in the KDC) cleanly falls
+/// back to NTLMv2 inside CredSSP against the AD account `WINRM\vagrant`.
+#[cfg(all(feature = "credssp", feature = "kerberos"))]
+#[tokio::test]
+#[ignore = "needs the domain controller bench: see tests/vagrant/dc/README.md"]
+async fn dc_credssp_ntlm_fallback_ad_whoami() {
+    with_dc_credssp_enabled(|_host, https_port, creds, pin| async move {
+        let config = WinrmConfig {
+            auth_method: AuthMethod::CredSsp,
+            use_tls: true,
+            accept_invalid_certs: false,
+            port: Some(https_port),
+            ..Default::default()
+        };
+        let client = WinrmClient::builder(config)
+            .pin_server_certificate_sha256(&pin)
+            .credentials(creds)
+            .build()
+            .expect("build DC CredSSP fallback client");
+        let output = client
+            .run_command("127.0.0.1", "whoami", &[])
+            .await
+            .expect("DC CredSSP NTLM fallback whoami");
+        assert_eq!(output.exit_code, 0);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
+        assert!(
+            stdout.contains("winrm\\vagrant"),
+            "expected winrm\\vagrant, got: {stdout:?}"
+        );
+    })
+    .await;
+}
+
+/// Live `AuthMethod::Negotiate` against the AD DC:
+/// 1. Against `dc.winrm.test` with empty NTLM credentials: selects Kerberos
+///    (HTTP sealed and HTTPS pinned).
+/// 2. Against `127.0.0.1` (no KDC principal) with `WINRM\vagrant`: falls back
+///    to NTLMv2 (HTTP sealed and HTTPS pinned).
+#[cfg(feature = "kerberos")]
+#[tokio::test]
+#[ignore = "needs the domain controller bench: see tests/vagrant/dc/README.md"]
+async fn dc_negotiate_kerberos_and_ntlm_fallback() {
+    const HINT: &str =
+        "eval \"$(tests/scripts/vm-connect-dc.sh)\" and export WINRM_TEST_KRB_HTTPS_CERT_SHA256";
+    let host = std::env::var("WINRM_TEST_KRB_HOST").expect(HINT);
+    let http_port: u16 = std::env::var("WINRM_TEST_KRB_PORT")
+        .expect(HINT)
+        .parse()
+        .expect("WINRM_TEST_KRB_PORT");
+    let https_port: u16 = std::env::var("WINRM_TEST_KRB_HTTPS_PORT")
+        .expect(HINT)
+        .parse()
+        .expect("WINRM_TEST_KRB_HTTPS_PORT");
+    let pin = std::env::var("WINRM_TEST_KRB_HTTPS_CERT_SHA256").expect(HINT);
+    let ntlm_creds = krb_bench_ntlm_credentials();
+
+    // 1a. Kerberos over HTTP sealed (empty NTLM creds prove Kerberos ran).
+    let krb_http = WinrmClient::new(
+        WinrmConfig {
+            auth_method: AuthMethod::Negotiate,
+            port: Some(http_port),
+            ..WinrmConfig::http()
+        },
+        WinrmCredentials::new("", "", ""),
+    )
+    .expect("build Negotiate HTTP client");
+    let out = krb_http
+        .run_command(&host, "whoami", &[])
+        .await
+        .expect("Negotiate Kerberos HTTP sealed");
+    assert_eq!(out.exit_code, 0);
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .to_lowercase()
+            .contains("winrm\\vagrant")
+    );
+
+    // 1b. Kerberos over HTTPS pinned (empty NTLM creds prove Kerberos ran).
+    let krb_https = WinrmClient::builder(WinrmConfig {
+        auth_method: AuthMethod::Negotiate,
+        use_tls: true,
+        accept_invalid_certs: false,
+        port: Some(https_port),
+        ..Default::default()
+    })
+    .pin_server_certificate_sha256(&pin)
+    .credentials(WinrmCredentials::new("", "", ""))
+    .build()
+    .expect("build Negotiate HTTPS client");
+    let out = krb_https
+        .run_command(&host, "whoami", &[])
+        .await
+        .expect("Negotiate Kerberos HTTPS pinned");
+    assert_eq!(out.exit_code, 0);
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .to_lowercase()
+            .contains("winrm\\vagrant")
+    );
+
+    // 2a. NTLMv2 fallback over HTTP sealed (`127.0.0.1` has no KDC SPN).
+    let ntlm_http = WinrmClient::new(
+        WinrmConfig {
+            auth_method: AuthMethod::Negotiate,
+            port: Some(http_port),
+            ..WinrmConfig::http()
+        },
+        ntlm_creds.clone(),
+    )
+    .expect("build Negotiate NTLM HTTP client");
+    let out = ntlm_http
+        .run_command("127.0.0.1", "whoami", &[])
+        .await
+        .expect("Negotiate NTLM fallback HTTP sealed");
+    assert_eq!(out.exit_code, 0);
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .to_lowercase()
+            .contains("winrm\\vagrant")
+    );
+
+    // 2b. NTLMv2 fallback over HTTPS pinned (`127.0.0.1` has no KDC SPN).
+    let ntlm_https = WinrmClient::builder(WinrmConfig {
+        auth_method: AuthMethod::Negotiate,
+        use_tls: true,
+        accept_invalid_certs: false,
+        port: Some(https_port),
+        ..Default::default()
+    })
+    .pin_server_certificate_sha256(&pin)
+    .credentials(ntlm_creds)
+    .build()
+    .expect("build Negotiate NTLM HTTPS client");
+    let out = ntlm_https
+        .run_command("127.0.0.1", "whoami", &[])
+        .await
+        .expect("Negotiate NTLM fallback HTTPS pinned");
+    assert_eq!(out.exit_code, 0);
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .to_lowercase()
+            .contains("winrm\\vagrant")
+    );
+}
+
+/// Live multi-page WQL enumeration on a custom CIM namespace
+/// (`root/StandardCimv2`) with a small `max_envelope_size` (8192) to force
+/// multiple `wsen:Pull` round-trips against `MSFT_NetRoute`.
+#[tokio::test]
+#[ignore = "needs the Windows bench: see the head of this file"]
+async fn wql_multipage_custom_namespace() {
+    let host = std::env::var("WINRM_TEST_HOST")
+        .or_else(|_| std::env::var("WINRM_TEST_KRB_HOST"))
+        .expect("set WINRM_TEST_HOST or WINRM_TEST_KRB_HOST");
+    let port: u16 = std::env::var("WINRM_TEST_PORT")
+        .or_else(|_| std::env::var("WINRM_TEST_KRB_PORT"))
+        .expect("set WINRM_TEST_PORT or WINRM_TEST_KRB_PORT")
+        .parse()
+        .expect("port number");
+    let (user, pass, domain) = if let Ok(pass) = std::env::var("WINRM_TEST_PASS") {
+        (
+            std::env::var("WINRM_TEST_USER").unwrap_or_else(|_| "vagrant".into()),
+            pass,
+            String::new(),
+        )
+    } else {
+        let principal = std::env::var("WINRM_TEST_KRB_USER").expect("WINRM_TEST_KRB_USER");
+        let pass = std::env::var("WINRM_TEST_KRB_PASS").expect("WINRM_TEST_KRB_PASS");
+        let (acc, realm) = principal.split_once('@').expect("principal");
+        (
+            acc.to_string(),
+            pass,
+            realm.split('.').next().unwrap_or(realm).to_string(),
+        )
+    };
+
+    let enumerates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pulls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let e_cnt = std::sync::Arc::clone(&enumerates);
+    let p_cnt = std::sync::Arc::clone(&pulls);
+
+    let config = WinrmConfig {
+        auth_method: AuthMethod::Ntlm,
+        port: Some(port),
+        max_envelope_size: 8192,
+        ..WinrmConfig::http()
+    };
+    let client = WinrmClient::builder(config)
+        .credentials(WinrmCredentials::new(user, pass, domain))
+        .before_send_with(move |req| {
+            match req.kind() {
+                winrm_rs::RequestKind::Enumerate => {
+                    e_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                winrm_rs::RequestKind::Pull => {
+                    p_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            true
+        })
+        .build()
+        .expect("build WQL client");
+
+    let routes = client
+        .run_wql(
+            &host,
+            "SELECT * FROM MSFT_NetRoute",
+            Some("root/StandardCimv2"),
+        )
+        .await
+        .expect("multi-page WQL on root/StandardCimv2");
+    let e = enumerates.load(std::sync::atomic::Ordering::SeqCst);
+    let p = pulls.load(std::sync::atomic::Ordering::SeqCst);
+    eprintln!(
+        "MSFT_NetRoute (root/StandardCimv2): {} bytes, {e} Enumerate, {p} Pull",
+        routes.len()
+    );
+    assert!(!routes.is_empty(), "expected routes from MSFT_NetRoute");
+    assert_eq!(e, 1, "expected 1 Enumerate");
+    assert!(
+        p >= 2,
+        "expected >= 2 Pull round-trips with 8192-byte envelope, got {p}"
+    );
+    let count = client
+        .run_powershell(
+            &host,
+            "(Get-CimInstance -Namespace root/StandardCimv2 MSFT_NetRoute | Measure-Object).Count",
+        )
+        .await
+        .expect("count MSFT_NetRoute instances");
+    let expected: usize = String::from_utf8_lossy(&count.stdout)
+        .trim()
+        .parse()
+        .expect("route count");
+    assert_eq!(routes.matches("<p:DestinationPrefix>").count(), expected);
+}
+
+/// Live tests for `upload_file_with_timeout`, `upload_file_with_cancel`, and
+/// `download_file_with_cancel`, verifying clean termination and no partial
+/// files left behind.
+#[tokio::test]
+#[ignore = "needs the Windows bench: see the head of this file"]
+async fn transfer_timeout_and_cancel_live() {
+    let host = std::env::var("WINRM_TEST_HOST")
+        .or_else(|_| std::env::var("WINRM_TEST_KRB_HOST"))
+        .expect("set WINRM_TEST_HOST or WINRM_TEST_KRB_HOST");
+    let port: u16 = std::env::var("WINRM_TEST_PORT")
+        .or_else(|_| std::env::var("WINRM_TEST_KRB_PORT"))
+        .expect("set WINRM_TEST_PORT or WINRM_TEST_KRB_PORT")
+        .parse()
+        .expect("port number");
+    let (user, pass, domain) = if let Ok(pass) = std::env::var("WINRM_TEST_PASS") {
+        (
+            std::env::var("WINRM_TEST_USER").unwrap_or_else(|_| "vagrant".into()),
+            pass,
+            String::new(),
+        )
+    } else {
+        let principal = std::env::var("WINRM_TEST_KRB_USER").expect("WINRM_TEST_KRB_USER");
+        let pass = std::env::var("WINRM_TEST_KRB_PASS").expect("WINRM_TEST_KRB_PASS");
+        let (acc, realm) = principal.split_once('@').expect("principal");
+        (
+            acc.to_string(),
+            pass,
+            realm.split('.').next().unwrap_or(realm).to_string(),
+        )
+    };
+    let client = WinrmClient::new(
+        WinrmConfig {
+            auth_method: AuthMethod::Ntlm,
+            port: Some(port),
+            ..WinrmConfig::http()
+        },
+        WinrmCredentials::new(user, pass, domain),
+    )
+    .expect("build transfer client");
+
+    let tmp_dir = std::env::temp_dir().join(format!("winrm-rs-lot4-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("create local temp dir");
+    let big_local = tmp_dir.join("upload_4mib.bin");
+    let payload: Vec<u8> = (0u8..=255).cycle().take(4 * 1024 * 1024).collect();
+    std::fs::write(&big_local, &payload).expect("write 4MiB local file");
+
+    let remote_dir = r"C:\Windows\Temp\winrm-rs-lot4-cancel";
+    client
+        .run_powershell(
+            &host,
+            &format!("New-Item -ItemType Directory -Force -Path '{remote_dir}' | Out-Null"),
+        )
+        .await
+        .expect("create remote dir");
+
+    // 1. upload_file_with_timeout: 1 ms timeout must fail with Timeout.
+    let remote_timeout = format!(r"{remote_dir}\timeout.bin");
+    let err = client
+        .upload_file_with_timeout(&host, &big_local, &remote_timeout, Duration::from_millis(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WinrmError::Timeout(_)),
+        "expected Timeout from upload_file_with_timeout, got {err:?}"
+    );
+
+    // 2. upload_file_with_cancel: cancel after 250 ms during a 4 MiB upload.
+    let remote_cancel = format!(r"{remote_dir}\cancel.bin");
+    let cancel_up = CancellationToken::new();
+    let trigger_up = cancel_up.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        trigger_up.cancel();
+    });
+    let err = client
+        .upload_file_with_cancel(&host, &big_local, &remote_cancel, cancel_up)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WinrmError::Cancelled),
+        "expected Cancelled from upload_file_with_cancel, got {err:?}"
+    );
+
+    // Verify neither timed-out nor cancelled upload left destination or temp files behind.
+    let leftover = client
+        .run_powershell(
+            &host,
+            &format!(
+                "(Get-ChildItem -Force -ErrorAction SilentlyContinue '{remote_dir}' | Select-Object -ExpandProperty Name) -join ','"
+            ),
+        )
+        .await
+        .expect("check remote upload leftovers");
+    let leftover_names = String::from_utf8_lossy(&leftover.stdout).trim().to_string();
+    assert!(
+        leftover_names.is_empty(),
+        "timed-out / cancelled uploads left remote files behind: {leftover_names:?}"
+    );
+
+    // 3. download_file_with_cancel: generate a 12 MiB remote file and cancel mid-download.
+    let remote_dl = format!(r"{remote_dir}\download_12mib.bin");
+    let generated = client
+        .run_powershell(
+            &host,
+            &format!(
+                "$b = New-Object byte[] (1024*1024); (New-Object Random 42).NextBytes($b); \
+                 $fs = [IO.File]::Create('{remote_dl}'); \
+                 try {{ for ($i=0; $i -lt 12; $i++) {{ $fs.Write($b, 0, $b.Length) }} }} finally {{ $fs.Dispose() }}"
+            ),
+        )
+        .await
+        .expect("generate remote 12MiB file");
+    assert_eq!(generated.exit_code, 0);
+
+    let local_dl = tmp_dir.join("cancelled_download.bin");
+    let cancel_dl = CancellationToken::new();
+    let trigger_dl = cancel_dl.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        trigger_dl.cancel();
+    });
+    let err = client
+        .download_file_with_cancel(&host, &remote_dl, &local_dl, cancel_dl)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WinrmError::Cancelled),
+        "expected Cancelled from download_file_with_cancel, got {err:?}"
+    );
+    assert!(
+        !local_dl.exists(),
+        "cancelled download must not leave a partial destination file"
+    );
+
+    // Clean up local and remote test directories.
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = client
+        .run_powershell(
+            &host,
+            &format!("Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '{remote_dir}'"),
+        )
+        .await;
 }

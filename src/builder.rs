@@ -250,13 +250,13 @@ impl<S> WinrmClientBuilder<S> {
     /// attempt. The authentication legs that message needs all go out under that
     /// one approval, and the hook never sees them. HTTP requests per approval:
     ///
-    /// - Basic, Certificate, and Kerberos over HTTP with
-    ///   [`EncryptionMode::Never`](crate::EncryptionMode::Never): 1.
-    /// - NTLM over HTTPS unsealed (a verified certificate under
-    ///   `EncryptionMode::Auto`, or `Never`), and NTLM over HTTP with `Never`:
-    ///   2 for every message (Negotiate, then the Authenticate that carries the
-    ///   message).
-    /// - Sealed NTLM or Kerberos (over HTTP, over HTTPS with
+    /// - Basic, Certificate, and Kerberos (or Negotiate using Kerberos) over
+    ///   HTTP with [`EncryptionMode::Never`](crate::EncryptionMode::Never): 1.
+    /// - NTLM (or Negotiate falling back to NTLM) over HTTPS unsealed (a
+    ///   verified certificate under `EncryptionMode::Auto`, or `Never`), and
+    ///   NTLM over HTTP with `Never`: 2 for every message (Negotiate, then the
+    ///   Authenticate that carries the message).
+    /// - Sealed NTLM, Kerberos or Negotiate (over HTTP, over HTTPS with
     ///   `accept_invalid_certs` under `Auto`, or with `Always`), and Kerberos
     ///   over HTTPS: 1 on a pooled authenticated connection. A new connection
     ///   is first authenticated by a handshake with no body (NTLM: Negotiate
@@ -290,7 +290,7 @@ impl<S> WinrmClientBuilder<S> {
     ///
     /// # When it runs
     ///
-    /// With NTLM or Kerberos, except over plain HTTP with
+    /// With NTLM, Kerberos or Negotiate, except over plain HTTP with
     /// `EncryptionMode::Never`, and with CredSSP, each request first takes one
     /// of its host's 32 data-request slots (plus 8 clean-up slots of their
     /// own for Signal and Delete; 128 data slots per client), waiting up to
@@ -488,10 +488,10 @@ impl<S> WinrmClientBuilder<S> {
         self
     }
 
-    /// Choose what NTLM and Kerberos do through a forwarding `http://` or
-    /// `https://` proxy (plain-HTTP endpoints only) that does not announce
-    /// `Proxy-Support: Session-Based-Authentication` with the server's 401
-    /// (RFC 4559 section 6). The default, [`ProxySessionAuth::Allow`], does
+    /// Choose what NTLM, Kerberos and Negotiate do through a forwarding
+    /// `http://` or `https://` proxy (plain-HTTP endpoints only) that does not
+    /// announce `Proxy-Support: Session-Based-Authentication` with the server's
+    /// 401 (RFC 4559 section 6). The default, [`ProxySessionAuth::Allow`], does
     /// not check, so that deployments through proxies that do not send the
     /// header keep working.
     ///
@@ -517,9 +517,10 @@ impl<S> WinrmClientBuilder<S> {
     /// character), upper-cased, at most 15 characters. A name that reduces to
     /// nothing sends an empty field.
     ///
-    /// It applies to [`AuthMethod::Ntlm`](crate::AuthMethod::Ntlm), sealed or
-    /// not; CredSSP and the Type 1 message are unchanged. Without this call,
-    /// the crate sends the detected name.
+    /// It applies to [`AuthMethod::Ntlm`](crate::AuthMethod::Ntlm) and the
+    /// NTLM fallback of [`AuthMethod::Negotiate`](crate::AuthMethod::Negotiate),
+    /// sealed or not; CredSSP and the Type 1 message are unchanged. Without
+    /// this call, the crate sends the detected name.
     pub fn ntlm_workstation(mut self, name: impl Into<String>) -> Self {
         self.options.workstation = Some(crate::ntlm::sanitize_workstation(&name.into()));
         self
@@ -631,7 +632,8 @@ impl WinrmClientBuilder<Ready> {
     /// - `AuthMethod::Basic` over plain HTTP, unless `encryption` is
     ///   `EncryptionMode::Never`;
     /// - `AuthMethod::Basic` over HTTPS with `accept_invalid_certs = true`;
-    /// - `EncryptionMode::Always` with a method other than NTLM or Kerberos;
+    /// - `EncryptionMode::Always` with a method other than NTLM, Kerberos or
+    ///   Negotiate;
     /// - `AuthMethod::Certificate` or `AuthMethod::CredSsp` without
     ///   `use_tls = true`, or Certificate without a usable certificate and
     ///   key;

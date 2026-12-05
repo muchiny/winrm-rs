@@ -1,10 +1,10 @@
 // CredSSP authentication transport for WinRM (MS-CSSP).
 //
-// **STATUS: EXPERIMENTAL.** Validated end-to-end against Windows Server
-// 2016, 2019, 2022 and 2025 (the `credssp` tests of
-// `tests/integration_real.rs`, which skip themselves on Server 2012 R2: its
-// HTTPS listener shares no cipher suite with rustls). The inner TLS leg
-// pulls OpenSSL.
+// Validated end-to-end against Windows Server 2016, 2019, 2022 and 2025
+// (workgroup and Active Directory domain controller, both NTLMv2 and
+// Kerberos-inside-CredSSP; the `credssp` tests of `tests/integration_real.rs`,
+// which skip themselves on Server 2012 R2: its HTTPS listener shares no cipher
+// suite with rustls). The inner TLS leg pulls OpenSSL.
 //
 // This implements the CredSSP protocol with TLS-in-TLS architecture:
 //
@@ -115,6 +115,14 @@ pub(crate) struct CredSspAuth {
     /// of the client's proxy route (`WinrmConfig::proxy`, or the one of the
     /// environment with `use_env_proxy(true)`).
     pub(crate) dial: Arc<CredSspDial>,
+    /// Budget for local Kerberos ticket acquisition when attempting Kerberos
+    /// inside CredSSP's SPNEGO exchange before falling back to NTLMv2.
+    #[cfg(feature = "kerberos")]
+    pub(crate) kdc_timeout: std::time::Duration,
+    /// Concurrency limiter for Kerberos KDC calls (shared across requests of
+    /// the client).
+    #[cfg(feature = "kerberos")]
+    pub(crate) kdc_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl CredSspAuth {
@@ -131,6 +139,11 @@ impl CredSspAuth {
         // reqwest entirely and drive raw HTTP/1.1 over a single tokio_rustls
         // TlsStream. See `CredSspConnection`.
         let endpoint = CredSspEndpoint::parse(url)?;
+        // Acquire any Kerberos service ticket before opening the TCP+TLS socket
+        // so a slow KDC exchange never holds a mid-handshake HTTP.sys connection.
+        #[cfg(feature = "kerberos")]
+        let krb_init = handshake::try_initiate_kerberos(self, &endpoint).await?;
+
         let mut conn =
             CredSspConnection::connect(&endpoint, &self.tls, dial, self.opts.clone()).await?;
 
@@ -138,7 +151,15 @@ impl CredSspAuth {
         // Microsoft HTTPAPI on the WSMAN listener expects). The same body is
         // re-sent during the auth handshake AND on the final TSCredentials
         // delivery.
-        let round5 = handshake::authenticate(&mut conn, self, &endpoint, body).await?;
+        let round5 = handshake::authenticate(
+            &mut conn,
+            self,
+            &endpoint,
+            body,
+            #[cfg(feature = "kerberos")]
+            krb_init,
+        )
+        .await?;
 
         let HttpResponse {
             status,

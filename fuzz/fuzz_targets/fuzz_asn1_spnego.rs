@@ -8,8 +8,8 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use winrm_rs::__fuzz::{
-    decode_spnego_final, decode_spnego_mech_list_mic, decode_spnego_token, encode_spnego_init,
-    encode_spnego_response,
+    decode_spnego_final, decode_spnego_mech_list_mic, decode_spnego_resp, decode_spnego_token,
+    encode_spnego_init, encode_spnego_init_kerberos, encode_spnego_response,
 };
 
 #[derive(Arbitrary, Debug)]
@@ -44,13 +44,30 @@ fuzz_target!(|input: Input<'_>| {
         );
     }
 
-    // NegTokenInit: wrap then unwrap must be the identity.
+    // Full NegTokenResp decoder never panics; every extracted field fits in `wire`.
+    if let Ok((_, mech, tok, mic)) = decode_spnego_resp(input.wire) {
+        for field in [mech, tok, mic].into_iter().flatten() {
+            assert!(
+                field.len() <= input.wire.len(),
+                "extracted NegTokenResp field larger than the SPNEGO message"
+            );
+        }
+    }
+
+    // NegTokenInit (NTLM and Kerberos): wrap then unwrap must be the identity.
     let init = encode_spnego_init(input.ntlm_token);
     assert_eq!(
         decode_spnego_token(&init).expect("our own NegTokenInit must decode"),
         input.ntlm_token,
         "NegTokenInit roundtrip"
     );
+    let krb_init = encode_spnego_init_kerberos(input.ntlm_token);
+    assert_eq!(
+        decode_spnego_token(&krb_init).expect("our own Kerberos NegTokenInit must decode"),
+        input.ntlm_token,
+        "Kerberos NegTokenInit roundtrip"
+    );
+    assert!(decode_spnego_resp(&krb_init).is_err());
 
     // NegTokenResp, with and without the mechListMIC that Windows requires.
     let resp = encode_spnego_response(input.ntlm_token, input.mech_list_mic);

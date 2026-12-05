@@ -38,8 +38,9 @@ see [Choosing a transport](#choosing-a-transport).
 - **NTLMv2 authentication** -- pure Rust, no OpenSSL or system SSPI required
 - **Basic authentication** -- over HTTPS; over plain HTTP only with `EncryptionMode::Never`, the explicit plaintext opt-in
 - **Kerberos authentication** -- via `cross-krb5`, feature-gated (`--features kerberos`); raw Kerberos GSS-API tokens under the `Negotiate` scheme, messages sealed with the Kerberos context over HTTP, and over HTTPS with `accept_invalid_certs`
+- **Negotiate authentication** -- `AuthMethod::Negotiate` selects Kerberos when `--features kerberos` is enabled and a service ticket is available locally, otherwise falls back to NTLMv2 (no post-wire downgrade)
 - **Certificate authentication** -- TLS client certificate auth
-- **CredSSP authentication** -- double-hop delegation, feature-gated (`--features credssp`) and experimental; see [Cargo features](#cargo-features)
+- **CredSSP authentication** -- double-hop delegation (NTLMv2 and Kerberos-inside-CredSSP), feature-gated (`--features credssp`); see [Cargo features](#cargo-features)
 - **PowerShell execution** -- scripts auto-encoded as UTF-16LE Base64 (`-EncodedCommand`)
 - **Raw command execution** -- `cmd.exe` command lines (the host runs every command through `cmd.exe /C`; arguments are not quoted)
 - **Full shell lifecycle** -- create, execute, receive, signal, delete
@@ -470,7 +471,7 @@ WINRM_HOST=server.corp.example WINRM_AUTH=kerberos cargo run --example auth_meth
 | `accept_invalid_certs` | `false` | Skip certificate chain and host-name checks (test only; see its rustdoc) |
 | `connect_timeout_secs` | `30` | TCP connection timeout |
 | `operation_timeout_secs` | `60` | WinRM operation timeout (SOAP-level) |
-| `auth_method` | `Ntlm` | `Basic`, `Ntlm`, `Kerberos`, `Certificate`, or `CredSsp` |
+| `auth_method` | `Ntlm` | `Basic`, `Ntlm`, `Kerberos`, `Certificate`, `CredSsp`, or `Negotiate` |
 | `max_envelope_size` | `153600` | Maximum SOAP envelope size in bytes |
 | `max_retries` | `0` | Retries for pre-send connect failures (`WinrmError::Http` with `is_connect()`, exponential backoff); never retries after sending or for CredSSP |
 | `client_cert_pem` | `None` | Path to client cert PEM (Certificate auth) |
@@ -479,7 +480,7 @@ WINRM_HOST=server.corp.example WINRM_AUTH=kerberos cargo run --example auth_meth
 | `codepage` | `65001` | Console output code page of the remote shell (65001 is UTF-8) |
 | `working_directory` | `None` | Initial working directory of the remote shell; `None` is the user profile directory (see its rustdoc before naming a directory that others can write to) |
 | `env_vars` | empty | Environment variables set in the remote shell when it is created |
-| `encryption` | `Auto` | Message sealing for NTLM and Kerberos: `Auto` (over HTTP, and over HTTPS with `accept_invalid_certs`), `Always`, `Never`. Basic over plain HTTP requires `Never`; `Always` with Basic, Certificate or CredSSP is refused |
+| `encryption` | `Auto` | Message sealing for NTLM, Kerberos and Negotiate: `Auto` (over HTTP, and over HTTPS with `accept_invalid_certs`), `Always`, `Never`. Basic over plain HTTP requires `Never`; `Always` with Basic, Certificate or CredSSP is refused |
 | `user_agent` | `None` | Custom HTTP `User-Agent` header; `None` sends `winrm-rs/<version>` |
 | `idle_timeout_secs` | `None` | Shell idle timeout in seconds; `None` leaves the server's default |
 | `max_output_bytes` | `Some(64 MiB)` | Cap on a command's stdout+stderr; `None` removes it |
@@ -509,8 +510,8 @@ winrm-rs logs through `tracing`. Below `trace` it logs no command text, argument
 | **v2.0** | HTTPS on 5986 by default, `WinrmConfig::https()` / `http()` presets, opt-in environment proxies and SOAP body logging | Done |
 | **v2.1** | MSRV 1.99, four more runnable examples | Done |
 | **v3.0** | Errors typed by cause (breaking), server answers read with an XML parser, host-side check of transfer paths, MSRV 1.100 | Done |
-| **v3.1** | Protocol, ASN.1 DER, NTLM-over-TLS and CredSSP hardening, relaxed builder typestate, transfer timeout/cancel | **Current** |
-| **v3.x** | CredSSP stabilization (`--features credssp`) | Planned |
+| **v3.1** | Protocol, ASN.1 DER, NTLM-over-TLS and CredSSP hardening, relaxed builder typestate, transfer timeout/cancel | Done |
+| **v3.2** | Streaming file transfers, `CommandStream` API, modular transport, Kerberos-in-CredSSP, `AuthMethod::Negotiate`, CredSSP stabilization | **Current** |
 
 ## Comparison
 
@@ -520,7 +521,7 @@ winrm-rs logs through `tracing`. Below `trace` it logs no command text, argument
 | NTLM | pure Rust (NTLMv2) | via requests-ntlm | built-in |
 | Kerberos | via cross-krb5 (v0.4) | via requests-kerberos | built-in |
 | Certificate | built-in (v0.4) | yes | yes |
-| CredSSP | feature `credssp` (experimental) | via pywinrm[credssp] | built-in |
+| CredSSP | feature `credssp` (NTLM & Kerberos) | via pywinrm[credssp] | built-in |
 | Message encryption | NTLM sealing (v0.3), Kerberos sealing | NTLM, Kerberos, CredSSP | NTLM and Kerberos (opt-in) |
 | TLS backend | rustls | OpenSSL | Go stdlib |
 | PowerShell encoding | built-in | built-in | built-in |
@@ -591,13 +592,13 @@ cargo test --test integration_real -- --ignored
 |---|---|---|
 | *(default)* | stable | NTLMv2, Basic, Certificate auth; no optional deps |
 | `kerberos` | stable | Pulls `cross-krb5`; requires a working `kinit` |
-| `credssp` | **experimental** | Double-hop delegation. Needs `use_tls = true` with a verified certificate: it refuses `accept_invalid_certs = true`, so pin the listener certificate with `pin_server_certificate_sha256` or trust its CA with `add_root_certificates_pem`. Reaches the host through no proxy, or an `http://` or `socks5://` one set in `WinrmConfig::proxy` or, with `use_env_proxy(true)`, taken from the environment per request (an `https://` or `socks4://` proxy is refused). It does not apply `max_retries` (see `AuthMethod::CredSsp`). Each request holds one of the connection slots shared with the other connection-bound methods for its whole exchange (32 per host, 128 per client). Validated end-to-end against Windows Server 2016, 2019, 2022 and 2025; not against Server 2012 R2, whose HTTPS listener shares no cipher suite with `rustls`. Delegates your cleartext password to the target: use it only toward hosts you trust as much as the account. Transfers refuse UNC paths by default since 2.0, so a double-hop to a share needs `.remote_path_policy(RemotePathPolicy::Any)` on the builder. Links the host OpenSSL; see below. |
+| `credssp` | stable | Double-hop delegation (negotiates Kerberos inside SPNEGO when combined with `--features kerberos` and a local ticket is available, otherwise NTLMv2). Needs `use_tls = true` with a verified certificate: it refuses `accept_invalid_certs = true`, so pin the listener certificate with `pin_server_certificate_sha256` or trust its CA with `add_root_certificates_pem`. Reaches the host through no proxy, or an `http://` or `socks5://` one set in `WinrmConfig::proxy` or, with `use_env_proxy(true)`, taken from the environment per request (an `https://` or `socks4://` proxy is refused). It does not apply `max_retries` (see `AuthMethod::CredSsp`). Each request holds one of the connection slots shared with the other connection-bound methods for its whole exchange (32 per host, 128 per client). Validated end-to-end against Windows Server 2016, 2019, 2022 and 2025 (workgroup and Active Directory domain controller, both NTLMv2 and Kerberos-in-CredSSP); not against Server 2012 R2, whose HTTPS listener shares no cipher suite with `rustls`. Delegates your cleartext password to the target: use it only toward hosts you trust as much as the account. Transfers refuse UNC paths by default since 2.0, so a double-hop to a share needs `.remote_path_policy(RemotePathPolicy::Any)` on the builder. Links the host OpenSSL; see below. |
 
 ### `credssp` and the host OpenSSL
 
 The `credssp` feature links the host's OpenSSL (libssl) through `openssl-sys`: dynamically by default, statically with `OPENSSL_STATIC=1`, from a chosen install with `OPENSSL_DIR`. Building needs the headers and `pkg-config` (`libssl-dev pkg-config` on Debian and Ubuntu, `openssl-devel` on Fedora and RHEL).
 
-The inner CredSSP TLS client runs on that library. It parses records the server controls, including the server certificate, before any NTLM authentication and with certificate verification off (the inner channel is bound by `pubKeyAuth` instead). Keep that library on a branch that still receives security fixes, from OpenSSL upstream or from your distribution's backports. As of `openssl-sys` 0.9.118 it builds against OpenSSL 1.1.0, 1.1.1, 3.x and 4.x and LibreSSL 3.5 to 4.4. This crate is interop-tested only with OpenSSL 3.5 against Windows Server 2016, 2019, 2022, and 2025. LibreSSL builds but has never been tested against SChannel. Each CredSSP handshake logs the OpenSSL version loaded at run time (`debug` level, target `winrm_rs::credssp`).
+The inner CredSSP TLS client runs on that library. It parses records the server controls, including the server certificate, before any Kerberos or NTLM authentication and with certificate verification off (the inner channel is bound by `pubKeyAuth` instead). Keep that library on a branch that still receives security fixes, from OpenSSL upstream or from your distribution's backports. As of `openssl-sys` 0.9.118 it builds against OpenSSL 1.1.0, 1.1.1, 3.x and 4.x and LibreSSL 3.5 to 4.4. This crate is interop-tested only with OpenSSL 3.5 against Windows Server 2016, 2019, 2022, and 2025. LibreSSL builds but has never been tested against SChannel. Each CredSSP handshake logs the OpenSSL version loaded at run time (`debug` level, target `winrm_rs::credssp`).
 
 ## License
 

@@ -179,6 +179,33 @@ mod wire {
         Ok((out_header, out_data))
     }
 
+    /// Verify the RFC 4121 wrap token header of an acceptor-sealed token:
+    /// at least `TOKEN_HEADER_LEN` bytes, `TOK_ID_WRAP`, `FLAG_SENT_BY_ACCEPTOR`,
+    /// `FLAG_SEALED`, and zero extra count (`EC == 0`, defense in depth against
+    /// CVE-2024-37370/37371 on older system MIT krb5).
+    pub(crate) fn check_acceptor_wrap_header(token: &[u8]) -> Result<&[u8], WinrmError> {
+        let header = token
+            .get(..TOKEN_HEADER_LEN)
+            .ok_or_else(|| sealing_error("sealed answer shorter than a wrap token header"))?;
+        let flags = header.get(2).copied().unwrap_or_default();
+        if header.get(..2) != Some(&TOK_ID_WRAP[..]) {
+            return Err(sealing_error("sealed answer is not an RFC 4121 wrap token"));
+        }
+        if flags & FLAG_SENT_BY_ACCEPTOR == 0 {
+            return Err(sealing_error("sealed answer was not sent by the server"));
+        }
+        if flags & FLAG_SEALED == 0 {
+            return Err(sealing_error("answer is signed but not encrypted"));
+        }
+        if header.get(4..6) != Some(&[0, 0][..]) {
+            return Err(sealing_error(
+                "sealed answer has a non-zero extra count (EC): a DCE-style or EC != 0 server, \
+                 which this client does not accept",
+            ));
+        }
+        Ok(header)
+    }
+
     /// Check that `frame.sealed` (security header then data of a sealed
     /// answer) is an RFC 4121 wrap token sent by the acceptor with its data
     /// encrypted, framed the way Windows frames it: a zero extra count (EC),
@@ -193,49 +220,27 @@ mod wire {
     /// instead (see `soap::parser::check_relates_to`).
     pub(crate) fn check_acceptor_sealed(frame: &sealed::Frame<'_>) -> Result<(), WinrmError> {
         let token = frame.sealed;
-        let header = token
-            .get(..TOKEN_HEADER_LEN)
-            .ok_or_else(|| sealing_error("sealed answer shorter than a wrap token header"))?;
-        let flags = header.get(2).copied().unwrap_or_default();
-        if header.get(..2) != Some(&TOK_ID_WRAP[..]) {
-            return Err(sealing_error("sealed answer is not an RFC 4121 wrap token"));
-        }
-        if flags & FLAG_SENT_BY_ACCEPTOR == 0 {
-            return Err(sealing_error("sealed answer was not sent by the server"));
-        }
-        if flags & FLAG_SEALED == 0 {
-            return Err(sealing_error("answer is signed but not encrypted"));
-        }
+        let header = check_acceptor_wrap_header(token)?;
         let header_len = token
             .len()
             .checked_sub(frame.length)
             .ok_or_else(|| sealing_error("sealed answer shorter than its plaintext length"))?;
-        let be16 = |range: std::ops::Range<usize>| {
-            header
-                .get(range)
-                .and_then(|b| <[u8; 2]>::try_from(b).ok())
-                .map(u16::from_be_bytes)
-        };
-        // Cannot fail: `header` is exactly `TOKEN_HEADER_LEN` (16) bytes, so both
-        // ranges exist. Kept so that no index is needed.
-        let (Some(ec), Some(rrc)) = (be16(4..6), be16(6..8)) else {
+        let Some(rrc) = header
+            .get(6..8)
+            .and_then(|b| <[u8; 2]>::try_from(b).ok())
+            .map(u16::from_be_bytes)
+        else {
             return Err(sealing_error(
                 "sealed answer shorter than a wrap token header",
             ));
         };
         tracing::trace!(
             target: "winrm_rs::kerberos::sealed",
-            ec,
+            ec = 0u16,
             rrc,
             header_len,
             "sealed answer framing"
         );
-        if ec != 0 {
-            return Err(sealing_error(
-                "sealed answer has a non-zero extra count (EC): a DCE-style or EC != 0 server, \
-                 which this client does not accept",
-            ));
-        }
         let expected = TOKEN_HEADER_LEN
             .checked_add(usize::from(rrc))
             .and_then(|n| n.checked_add(CONFOUNDER_LEN));
@@ -340,6 +345,8 @@ mod wire {
     }
 }
 
+#[cfg(any(all(feature = "credssp", feature = "kerberos"), test))]
+use wire::check_acceptor_wrap_header;
 #[cfg(feature = "kerberos")]
 use wire::{SEALING_PROTOCOL, check_bound_certificate, finish_mutual, sealing_error};
 #[cfg(any(feature = "kerberos", feature = "__internal", test))]
@@ -446,6 +453,56 @@ impl KerberosSession {
         }
         String::from_utf8(plaintext.to_vec()).map_err(|_| bad("plaintext is not UTF-8"))
     }
+
+    /// Wrap `plaintext` as an encrypted RFC 4121 GSS-API wrap token for
+    /// CredSSP (`pubKeyAuth` and `authInfo`).
+    #[cfg(feature = "credssp")]
+    pub(crate) fn wrap_raw(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, WinrmError> {
+        use cross_krb5::K5Ctx;
+        let wrapped = self
+            .ctx
+            .wrap(true, plaintext)
+            .map_err(|e| wire::wrap_error(format!("wrap failed: {e}")))?;
+        Ok(wrapped.to_vec())
+    }
+
+    /// Verify and unwrap an acceptor-sealed RFC 4121 GSS-API wrap token from
+    /// CredSSP (`pubKeyAuth`). Refuses unsealed or initiator-flagged tokens
+    /// before invoking `gss_unwrap`.
+    #[cfg(feature = "credssp")]
+    pub(crate) fn unwrap_raw(&mut self, token: &[u8]) -> Result<Vec<u8>, WinrmError> {
+        use cross_krb5::K5Ctx;
+        check_acceptor_wrap_header(token)?;
+        let plaintext = self
+            .ctx
+            .unwrap(token)
+            .map_err(|e| sealing_error(format!("unwrap failed: {e}")))?;
+        Ok(plaintext.to_vec())
+    }
+}
+
+/// Complete a pending CredSSP Kerberos context with the server's AP-REP.
+#[cfg(all(feature = "credssp", feature = "kerberos"))]
+pub(crate) fn finish_credssp_mutual(
+    pending: cross_krb5::PendingClientCtx,
+    server_token: &[u8],
+) -> Result<KerberosSession, WinrmError> {
+    let ctx = finish_mutual(pending, Some(server_token.to_vec()))?;
+    Ok(KerberosSession { ctx })
+}
+
+/// Outcome of attempting to initiate a Kerberos client context locally.
+#[cfg(feature = "kerberos")]
+pub(crate) enum KerberosInit {
+    /// A valid service ticket was acquired and the initial AP-REQ token built.
+    Ready {
+        pending: cross_krb5::PendingClientCtx,
+        token: Vec<u8>,
+    },
+    /// Local Kerberos initiation could not acquire a ticket for this target
+    /// (e.g., no TGT, unknown realm, or SPN not in KDC). Safe to fall back
+    /// before anything is sent on the wire.
+    Unavailable(String),
 }
 
 /// The library's pending client context, seen through the testable seam.
@@ -468,6 +525,45 @@ impl wire::PendingStep for cross_krb5::PendingClientCtx {
 
 #[cfg(feature = "kerberos")]
 impl KerberosAuth {
+    /// Attempt to initiate a Kerberos client context and produce the raw
+    /// GSS-API initial token (AP-REQ).
+    ///
+    /// Distinguishes local ticket unavailability ([`KerberosInit::Unavailable`],
+    /// e.g. no TGT or SPN absent from KDC) from hard transport/runtime errors
+    /// (`Timeout`, `Internal`) so [`AuthMethod::Negotiate`](crate::AuthMethod::Negotiate)
+    /// and CredSSP can fall back to NTLMv2 before anything crosses the wire.
+    pub(crate) async fn try_initiate(
+        &self,
+        channel_bindings: Option<Vec<u8>>,
+    ) -> Result<KerberosInit, WinrmError> {
+        let service_principal = self.service_principal.clone();
+        run_blocking_bounded(self.kdc_timeout, self.kdc_slots.clone(), move || {
+            use cross_krb5::{ClientCtx, InitiateFlags};
+            // Empty flags: mutual authentication and confidentiality are both
+            // requested and required by cross-krb5.
+            match ClientCtx::new(
+                InitiateFlags::empty(),
+                None, // use default credentials (from kinit)
+                &service_principal,
+                channel_bindings.as_deref(),
+            ) {
+                Ok((pending, token)) => Ok(KerberosInit::Ready {
+                    pending,
+                    token: token.to_vec(),
+                }),
+                Err(e) => Ok(KerberosInit::Unavailable(e.to_string())),
+            }
+        })
+        .await
+    }
+
+    /// Encode a raw Kerberos GSS-API token as an HTTP `Negotiate` header value.
+    fn negotiate_header(token: &[u8]) -> String {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD as B64;
+        format!("Negotiate {}", B64.encode(token))
+    }
+
     /// The first Kerberos token for the service principal, and the pending
     /// context it starts.
     ///
@@ -478,23 +574,12 @@ impl KerberosAuth {
         &self,
         channel_bindings: Option<Vec<u8>>,
     ) -> Result<(cross_krb5::PendingClientCtx, String), WinrmError> {
-        let service_principal = self.service_principal.clone();
-        run_blocking_bounded(self.kdc_timeout, self.kdc_slots.clone(), move || {
-            use base64::Engine;
-            use base64::engine::general_purpose::STANDARD as B64;
-            use cross_krb5::{ClientCtx, InitiateFlags};
-            // Empty flags: mutual authentication and confidentiality are both
-            // requested and required by cross-krb5.
-            let (ctx, token) = ClientCtx::new(
-                InitiateFlags::empty(),
-                None, // use default credentials (from kinit)
-                &service_principal,
-                channel_bindings.as_deref(),
-            )
-            .map_err(|e| WinrmError::Authentication(format!("Kerberos init: {e}")))?;
-            Ok((ctx, format!("Negotiate {}", B64.encode(&*token))))
-        })
-        .await
+        match self.try_initiate(channel_bindings).await? {
+            KerberosInit::Ready { pending, token } => Ok((pending, Self::negotiate_header(&token))),
+            KerberosInit::Unavailable(e) => {
+                Err(WinrmError::Authentication(format!("Kerberos init: {e}")))
+            }
+        }
     }
 
     /// The server's Kerberos token (`WWW-Authenticate: Negotiate <token>`).
@@ -568,6 +653,21 @@ impl KerberosAuth {
         cert: Option<&crate::tls::CertHandle>,
         url: &str,
     ) -> Result<(KerberosSession, bool), WinrmError> {
+        self.establish_with_initial(http, cert, url, None).await
+    }
+
+    /// Like [`Self::establish`], reusing an already-initiated plain-HTTP
+    /// `(pending, token)` pair when `url` is not `https://` so Negotiate does
+    /// not acquire a second token before sending the AP-REQ. Over `https://`,
+    /// any unbound `initial` is discarded and a CBT-bound token is initiated
+    /// after probing and pinning the server certificate.
+    pub(crate) async fn establish_with_initial(
+        &self,
+        http: &reqwest::Client,
+        cert: Option<&crate::tls::CertHandle>,
+        url: &str,
+        initial: Option<(cross_krb5::PendingClientCtx, Vec<u8>)>,
+    ) -> Result<(KerberosSession, bool), WinrmError> {
         use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
         let bound = if url.starts_with("https://") {
             let der = self.endpoint_certificate(http, cert, url).await?;
@@ -585,18 +685,22 @@ impl KerberosAuth {
         } else {
             None
         };
-        let bindings = bound
-            .as_deref()
-            .map(|der| {
-                crate::ntlm::crypto::tls_server_end_point(der).ok_or_else(|| {
-                    WinrmError::Authentication(format!(
-                        "Kerberos channel binding: {}",
-                        crate::ntlm::crypto::NO_BINDING_HASH
-                    ))
-                })
-            })
-            .transpose()?;
-        let (pending, auth_header) = self.initiate(bindings).await?;
+        let (pending, auth_header) = match (bound.as_deref(), initial) {
+            (None, Some((pending, token))) => (pending, Self::negotiate_header(&token)),
+            (bound_der, _) => {
+                let bindings = bound_der
+                    .map(|der| {
+                        crate::ntlm::crypto::tls_server_end_point(der).ok_or_else(|| {
+                            WinrmError::Authentication(format!(
+                                "Kerberos channel binding: {}",
+                                crate::ntlm::crypto::NO_BINDING_HASH
+                            ))
+                        })
+                    })
+                    .transpose()?;
+                self.initiate(bindings).await?
+            }
+        };
         let resp = http
             .post(url)
             .header(CONTENT_TYPE, "application/soap+xml;charset=UTF-8")
@@ -636,31 +740,37 @@ impl KerberosAuth {
         let ctx = finish_mutual(pending, server_token)?;
         Ok((KerberosSession { ctx }, closing))
     }
-}
-
-#[cfg(feature = "kerberos")]
-impl AuthTransport for KerberosAuth {
-    /// Unsealed request over plain HTTP (`EncryptionMode::Never`): a new
-    /// context per request, its token authenticating the request that
-    /// carries the body in plaintext. The server's AP-REP is verified when
-    /// the answer carries one, but not required: nothing on this path is
-    /// protected, the answer included. (HTTPS and sealing run on dedicated
-    /// connections through [`Self::establish`], which requires it.)
-    async fn send_authenticated(
+    /// Send one unsealed Kerberos request over plain HTTP using an
+    /// already-initiated `(ctx, token)` pair (used by `AuthMethod::Negotiate`
+    /// after pre-flight ticket acquisition).
+    pub(crate) async fn send_authenticated_with_initial(
         &self,
         http: &reqwest::Client,
         url: &str,
         body: String,
+        initial: (cross_krb5::PendingClientCtx, Vec<u8>),
+    ) -> Result<String, WinrmError> {
+        let (ctx, token) = initial;
+        self.send_initiated(http, url, body, ctx, &Self::negotiate_header(&token))
+            .await
+    }
+
+    async fn send_initiated(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        body: String,
+        ctx: cross_krb5::PendingClientCtx,
+        auth_header: &str,
     ) -> Result<String, WinrmError> {
         use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 
-        let (ctx, auth_header) = self.initiate(None).await?;
         let resp = http
             .post(url)
             .header(CONTENT_TYPE, "application/soap+xml;charset=UTF-8")
             .header(
                 AUTHORIZATION,
-                crate::auth::authorization_value(&auth_header)?,
+                crate::auth::authorization_value(auth_header)?,
             )
             .body(body)
             .send()
@@ -690,6 +800,26 @@ impl AuthTransport for KerberosAuth {
             return Err(unsealed_error(status, &body, url.starts_with("http://")));
         }
         Ok(body)
+    }
+}
+
+#[cfg(feature = "kerberos")]
+impl AuthTransport for KerberosAuth {
+    /// Unsealed request over plain HTTP (`EncryptionMode::Never`): a new
+    /// context per request, its token authenticating the request that
+    /// carries the body in plaintext. The server's AP-REP is verified when
+    /// the answer carries one, but not required: nothing on this path is
+    /// protected, the answer included. (HTTPS and sealing run on dedicated
+    /// connections through [`Self::establish`], which requires it.)
+    async fn send_authenticated(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        body: String,
+    ) -> Result<String, WinrmError> {
+        let (ctx, auth_header) = self.initiate(None).await?;
+        self.send_initiated(http, url, body, ctx, &auth_header)
+            .await
     }
 }
 

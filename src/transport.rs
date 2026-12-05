@@ -45,10 +45,12 @@ pub(crate) use retry::{BeforeSend, legacy_hook};
 pub(crate) use routing::max_response_bytes;
 
 use host::host_key;
-use pool::{AuthConn, ConnPool, Lane, Sealer, SlotGuard};
+use pool::{AuthConn, ConnKind, ConnPool, Lane, Sealer, SlotGuard};
 use retry::is_retryable;
 #[cfg(not(feature = "credssp"))]
 use routing::CREDSSP_FEATURE_REQUIRED;
+#[cfg(feature = "kerberos")]
+use routing::warn_ntlm_over_http;
 use routing::{
     BASIC_UNVERIFIED_TLS, CREDSSP_UNAUTHENTICATED_TLS, PreparedAuth, Route, build_http_client,
     check_encryption_policy, dedicated_slot, load_client_auth, method_name, origin_client_tls,
@@ -185,6 +187,20 @@ pub(crate) struct HttpTransport {
     /// announced session-based authentication on the server's 401.
     #[cfg(feature = "kerberos")]
     proxy_probes: Mutex<proxy::BoundedStringMap<bool>>,
+    /// Deduplicates the runtime plain-HTTP NTLM warning emitted on `Negotiate`
+    /// fallback so it logs at most once per transport.
+    #[cfg(feature = "kerberos")]
+    ntlm_http_warned: std::sync::atomic::AtomicBool,
+}
+
+/// Parameters for a single dedicated-connection exchange (avoiding positional
+/// booleans and encoding whether a stale-connection reopen must stay on
+/// Kerberos).
+#[derive(Clone, Copy)]
+struct DedicatedExchange {
+    kind: ConnKind,
+    reused: bool,
+    kerberos_only: bool,
 }
 
 /// Resolved TLS configuration built once during [`HttpTransport::with_provider`].
@@ -380,6 +396,8 @@ impl HttpTransport {
             ))),
             #[cfg(feature = "kerberos")]
             proxy_probes: Mutex::new(proxy::BoundedStringMap::new(proxy::MAX_PROXY_CACHE_ENTRIES)),
+            #[cfg(feature = "kerberos")]
+            ntlm_http_warned: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -511,7 +529,12 @@ impl HttpTransport {
 
     #[cfg(test)]
     fn take_conn(&self, host: &str, sealed: bool) -> Option<Box<AuthConn>> {
-        self.pool.take_conn(host, sealed)
+        let kind = if sealed {
+            ConnKind::Sealed
+        } else {
+            ConnKind::NtlmOverTls
+        };
+        self.pool.take_conn(host, kind)
     }
 
     #[cfg(test)]
@@ -627,6 +650,13 @@ impl HttpTransport {
                     .send_authenticated(&self.http, url, request.body().to_owned())
                     .await
             }
+            #[cfg(feature = "kerberos")]
+            Route::NegotiateOverTls => {
+                self.send_negotiate_over_tls(host, url, request, dedicated_slot(slot)?)
+                    .await
+            }
+            #[cfg(feature = "kerberos")]
+            Route::NegotiatePlain => self.send_negotiate_plain(url, request).await,
             Route::Certificate => {
                 self.auth
                     .certificate()?
@@ -751,7 +781,7 @@ impl HttpTransport {
     /// A dedicated connection to `host`, not yet used: a client keeping
     /// one connection behind an open [`ConnGate`], and over HTTPS its own
     /// capturing verifier with TLS session resumption off.
-    fn new_conn(&self, host: &str) -> Result<Box<AuthConn>, WinrmError> {
+    fn new_conn_with_kind(&self, host: &str, kind: ConnKind) -> Result<Box<AuthConn>, WinrmError> {
         let mut tls = self.client_tls.clone();
         let cert = match &self.server_verifier {
             Some(verifier) => {
@@ -771,6 +801,7 @@ impl HttpTransport {
         let gate = Arc::new(ConnGate::new(&self.config));
         Ok(Box::new(AuthConn {
             host: host_key(host),
+            kind,
             http: build_http_client(&self.config, &self.route, tls, 1, Some(Arc::clone(&gate)))?,
             cert,
             gate: Some(gate),
@@ -780,21 +811,73 @@ impl HttpTransport {
         }))
     }
 
-    /// Open a sealed connection to `host`, bounded as a whole by `budget`.
+    #[cfg(test)]
+    fn new_conn(&self, host: &str) -> Result<Box<AuthConn>, WinrmError> {
+        self.new_conn_with_kind(host, ConnKind::NtlmOverTls)
+    }
+
+    /// Emit the plain-HTTP NTLM warning at most once per transport on
+    /// runtime `AuthMethod::Negotiate` fallback.
+    #[cfg(feature = "kerberos")]
+    fn warn_ntlm_over_http_once(&self) {
+        if !self.config.use_tls
+            && !self
+                .ntlm_http_warned
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            warn_ntlm_over_http(&self.config);
+        }
+    }
+
+    /// Establish an NTLM sealing session on the dedicated client `http`.
+    async fn ntlm_sealing_handshake(
+        &self,
+        http: &reqwest::Client,
+        cert: Option<&CertHandle>,
+        gate: Option<&ConnGate>,
+        url: &str,
+    ) -> Result<(Sealer, bool), WinrmError> {
+        let proxy_gate = self.proxy_gate(url);
+        let (session_key, closing) = self
+            .auth
+            .ntlm()?
+            .authenticate(http, cert, gate, proxy_gate.as_ref(), url)
+            .await?;
+        Ok((
+            Sealer::Ntlm(SealingSession::boxed_from_auth(&session_key)),
+            closing,
+        ))
+    }
+
+    /// Open a sealed (or Kerberos-over-TLS) connection to `host`, bounded as a
+    /// whole by `budget`. When `kerberos_only` is true, or once Kerberos has
+    /// crossed the wire on iteration 0 (`closing == true`), refuses any
+    /// downgrade to NTLM.
     async fn open_authenticated_conn(
         &self,
         host: &str,
         url: &str,
+        kind: ConnKind,
         budget: Duration,
+        mut kerberos_only: bool,
     ) -> Result<Box<AuthConn>, WinrmError> {
         let method = &self.config.auth_method;
         let handshake = async {
             for _ in 0..2 {
-                let mut conn = self.new_conn(host)?;
+                let mut conn = self.new_conn_with_kind(host, kind)?;
                 let (session, closing) = self
-                    .sealing_handshake(&conn.http, conn.cert.as_ref(), conn.gate.as_deref(), url)
+                    .sealing_handshake(
+                        &conn.http,
+                        conn.cert.as_ref(),
+                        conn.gate.as_deref(),
+                        url,
+                        kerberos_only,
+                    )
                     .await?;
                 if closing {
+                    if session.auth_method() == AuthMethod::Kerberos {
+                        kerberos_only = true;
+                    }
                     debug!(
                         method = method_name(method),
                         "server closed the connection after authentication; authenticating a new one"
@@ -815,7 +898,7 @@ impl HttpTransport {
         };
         tokio::time::timeout(budget, handshake)
             .await
-            .unwrap_or_else(|_| Err(WinrmError::Timeout(budget.as_secs())))
+            .unwrap_or_else(|_| Err(WinrmError::Timeout(budget.as_secs().max(1))))
     }
 
     /// Establish a sealing session on the dedicated client `http`.
@@ -825,29 +908,157 @@ impl HttpTransport {
         cert: Option<&CertHandle>,
         gate: Option<&ConnGate>,
         url: &str,
+        #[cfg_attr(
+            not(feature = "kerberos"),
+            expect(unused_variables, reason = "only used with the kerberos feature")
+        )]
+        kerberos_only: bool,
     ) -> Result<(Sealer, bool), WinrmError> {
         match self.config.auth_method {
-            AuthMethod::Ntlm => {
-                let proxy_gate = self.proxy_gate(url);
-                let (session_key, closing) = self
-                    .auth
-                    .ntlm()?
-                    .authenticate(http, cert, gate, proxy_gate.as_ref(), url)
-                    .await?;
-                Ok((
-                    Sealer::Ntlm(SealingSession::boxed_from_auth(&session_key)),
-                    closing,
-                ))
-            }
+            AuthMethod::Ntlm => self.ntlm_sealing_handshake(http, cert, gate, url).await,
             #[cfg(feature = "kerberos")]
             AuthMethod::Kerberos => {
                 let (session, closing) =
                     self.auth.kerberos(url)?.establish(http, cert, url).await?;
                 Ok((Sealer::Kerberos(session), closing))
             }
+            #[cfg(feature = "kerberos")]
+            AuthMethod::Negotiate if kerberos_only => {
+                self.kerberos_proxy_probe(url).await?;
+                let (session, closing) =
+                    self.auth.kerberos(url)?.establish(http, cert, url).await?;
+                Ok((Sealer::Kerberos(session), closing))
+            }
+            #[cfg(feature = "kerberos")]
+            AuthMethod::Negotiate => {
+                let krb = self.auth.kerberos(url)?;
+                match krb.try_initiate(None).await? {
+                    crate::auth::kerberos::KerberosInit::Ready { pending, token } => {
+                        self.kerberos_proxy_probe(url).await?;
+                        debug!(spn = %krb.service_principal, "Negotiate: selected Kerberos");
+                        let (session, closing) = krb
+                            .establish_with_initial(http, cert, url, Some((pending, token)))
+                            .await?;
+                        Ok((Sealer::Kerberos(session), closing))
+                    }
+                    crate::auth::kerberos::KerberosInit::Unavailable(reason) => {
+                        debug!(
+                            spn = %krb.service_principal,
+                            reason = %reason,
+                            "Negotiate: Kerberos ticket unavailable, falling back to NTLMv2"
+                        );
+                        self.warn_ntlm_over_http_once();
+                        self.ntlm_sealing_handshake(http, cert, gate, url).await
+                    }
+                }
+            }
+            #[cfg(not(feature = "kerberos"))]
+            AuthMethod::Negotiate => self.ntlm_sealing_handshake(http, cert, gate, url).await,
             _ => Err(WinrmError::Internal(
                 "message encryption requested for an auth method without it".into(),
             )),
+        }
+    }
+
+    /// Run an unsealed Negotiate exchange over HTTPS: reuse an idle
+    /// `KerberosOverTls` connection if one exists, otherwise check for a local
+    /// Kerberos ticket within a single request budget before falling back to
+    /// `NtlmOverTls` (kept in its own pool kind so protocols never mix).
+    #[cfg(feature = "kerberos")]
+    async fn send_negotiate_over_tls(
+        &self,
+        host: &str,
+        url: &str,
+        request: &SoapRequest,
+        slot: SlotGuard,
+    ) -> Result<String, WinrmError> {
+        if let Some(conn) = self.pool.take_conn(host, ConnKind::KerberosOverTls) {
+            let state = DedicatedExchange {
+                kind: ConnKind::KerberosOverTls,
+                reused: true,
+                kerberos_only: true,
+            };
+            return self
+                .exchange_on_dedicated(conn, state, host, url, request, slot)
+                .await;
+        }
+        let budget = self.request_budget();
+        let start = Instant::now();
+        let krb = self.auth.kerberos(url)?;
+        let init = tokio::time::timeout(budget, krb.try_initiate(None))
+            .await
+            .unwrap_or_else(|_| Err(WinrmError::Timeout(budget.as_secs().max(1))))?;
+        match init {
+            crate::auth::kerberos::KerberosInit::Ready { .. } => {
+                debug!(spn = %krb.service_principal, "Negotiate (HTTPS): selected Kerberos");
+                let remaining = budget.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Err(WinrmError::Timeout(budget.as_secs().max(1)));
+                }
+                let conn = self
+                    .open_dedicated_conn_with_budget(
+                        host,
+                        url,
+                        ConnKind::KerberosOverTls,
+                        remaining,
+                        true,
+                    )
+                    .await?;
+                let state = DedicatedExchange {
+                    kind: ConnKind::KerberosOverTls,
+                    reused: false,
+                    kerberos_only: true,
+                };
+                self.exchange_on_dedicated(conn, state, host, url, request, slot)
+                    .await
+            }
+            crate::auth::kerberos::KerberosInit::Unavailable(reason) => {
+                debug!(
+                    spn = %krb.service_principal,
+                    reason = %reason,
+                    "Negotiate (HTTPS): Kerberos ticket unavailable, falling back to NTLMv2"
+                );
+                self.send_ntlm_over_tls(host, url, request.body(), slot)
+                    .await
+            }
+        }
+    }
+
+    /// Run an unsealed Negotiate exchange over plain HTTP (`EncryptionMode::Never`):
+    /// use Kerberos when a local ticket exists (failing closed on post-wire
+    /// error), else fall back to plain NTLMv2.
+    #[cfg(feature = "kerberos")]
+    async fn send_negotiate_plain(
+        &self,
+        url: &str,
+        request: &SoapRequest,
+    ) -> Result<String, WinrmError> {
+        let krb = self.auth.kerberos(url)?;
+        match krb.try_initiate(None).await? {
+            crate::auth::kerberos::KerberosInit::Ready { pending, token } => {
+                self.kerberos_proxy_probe(url).await?;
+                debug!(spn = %krb.service_principal, "Negotiate (HTTP): selected Kerberos");
+                krb.send_authenticated_with_initial(
+                    &self.http,
+                    url,
+                    request.body().to_owned(),
+                    (pending, token),
+                )
+                .await
+            }
+            crate::auth::kerberos::KerberosInit::Unavailable(reason) => {
+                debug!(
+                    spn = %krb.service_principal,
+                    reason = %reason,
+                    "Negotiate (HTTP): Kerberos ticket unavailable, falling back to NTLMv2"
+                );
+                self.warn_ntlm_over_http_once();
+                let gate = self.proxy_gate(url);
+                self.auth
+                    .ntlm()?
+                    .send_plain(&self.http, gate.as_ref(), url, request.body())
+                    .await
+            }
         }
     }
 
@@ -861,20 +1072,57 @@ impl HttpTransport {
         sealed: bool,
         slot: SlotGuard,
     ) -> Result<String, WinrmError> {
-        let _slot = slot;
-        let (mut conn, reused) = match self.pool.take_conn(host, sealed) {
-            Some(conn) => (conn, true),
-            None => (self.open_dedicated_conn(host, url, sealed).await?, false),
+        let kind = if sealed {
+            ConnKind::Sealed
+        } else {
+            ConnKind::KerberosOverTls
         };
+        let (conn, reused) = match self.pool.take_conn(host, kind) {
+            Some(conn) => (conn, true),
+            None => (
+                self.open_dedicated_conn(host, url, kind, !sealed).await?,
+                false,
+            ),
+        };
+        let kerberos_only = !sealed
+            || conn
+                .session
+                .as_ref()
+                .is_some_and(|s| s.auth_method() == AuthMethod::Kerberos);
+        let state = DedicatedExchange {
+            kind,
+            reused,
+            kerberos_only,
+        };
+        self.exchange_on_dedicated(conn, state, host, url, request, slot)
+            .await
+    }
+
+    /// Complete one exchange on `conn`, reopening once if a reused connection
+    /// failed before anything was sent, and returning healthy connections to
+    /// the idle pool.
+    async fn exchange_on_dedicated(
+        &self,
+        mut conn: Box<AuthConn>,
+        state: DedicatedExchange,
+        host: &str,
+        url: &str,
+        request: &SoapRequest,
+        slot: SlotGuard,
+    ) -> Result<String, WinrmError> {
+        let _slot = slot;
+        let sealed = state.kind == ConnKind::Sealed;
         let cap = self.max_response_bytes();
         let mut outcome = Self::exchange_on(&mut conn, url, request, sealed, cap).await;
-        if reused && matches!(&outcome, Err(SealedFailure::Error(e)) if is_retryable(e)) {
+        if state.reused && matches!(&outcome, Err(SealedFailure::Error(e)) if is_retryable(e)) {
             debug!(
                 method = method_name(&self.config.auth_method),
                 "reused dedicated connection is gone and nothing was sent; authenticating a new one"
             );
             drop(conn);
-            conn = self.open_dedicated_conn(host, url, sealed).await?;
+            conn = self
+                .open_dedicated_conn(host, url, state.kind, state.kerberos_only)
+                .await?;
             outcome = Self::exchange_on(&mut conn, url, request, sealed, cap).await;
         }
         match outcome {
@@ -888,9 +1136,9 @@ impl HttpTransport {
             }
             Err(SealedFailure::Unauthorized) => {
                 let name = method_name(&self.config.auth_method);
-                let kind = if sealed { "sealed " } else { "" };
+                let kind_label = if sealed { "sealed " } else { "" };
                 Err(WinrmError::Connection(format!(
-                    "HTTP 401 to a {kind}{name} request on an authenticated connection: the \
+                    "HTTP 401 to a {kind_label}{name} request on an authenticated connection: the \
                      connection no longer carries the {name} session (usually the server \
                      closed an idle connection), but a 401 does not prove the request did \
                      not run; it was NOT resent: retry the call if it is safe to run again"
@@ -900,18 +1148,33 @@ impl HttpTransport {
         }
     }
 
-    /// Open a new authenticated dedicated connection; keep its sealing session
-    /// only when `sealed`.
+    /// Open a new authenticated dedicated connection within the client's
+    /// request budget; keep its sealing session only when `kind == ConnKind::Sealed`.
     async fn open_dedicated_conn(
         &self,
         host: &str,
         url: &str,
-        sealed: bool,
+        kind: ConnKind,
+        kerberos_only: bool,
+    ) -> Result<Box<AuthConn>, WinrmError> {
+        self.open_dedicated_conn_with_budget(host, url, kind, self.request_budget(), kerberos_only)
+            .await
+    }
+
+    /// Open a new authenticated dedicated connection within `budget`; keep its
+    /// sealing session only when `kind == ConnKind::Sealed`.
+    async fn open_dedicated_conn_with_budget(
+        &self,
+        host: &str,
+        url: &str,
+        kind: ConnKind,
+        budget: Duration,
+        kerberos_only: bool,
     ) -> Result<Box<AuthConn>, WinrmError> {
         let mut conn = self
-            .open_authenticated_conn(host, url, self.request_budget())
+            .open_authenticated_conn(host, url, kind, budget, kerberos_only)
             .await?;
-        if !sealed {
+        if kind != ConnKind::Sealed {
             conn.session = None;
         }
         Ok(conn)
@@ -1080,9 +1343,9 @@ impl HttpTransport {
         slot: SlotGuard,
     ) -> Result<String, WinrmError> {
         let _slot = slot;
-        let (mut conn, reused) = match self.pool.take_conn(host, false) {
+        let (mut conn, reused) = match self.pool.take_conn(host, ConnKind::NtlmOverTls) {
             Some(conn) => (conn, true),
-            None => (self.new_conn(host)?, false),
+            None => (self.new_conn_with_kind(host, ConnKind::NtlmOverTls)?, false),
         };
         let auth = self.auth.ntlm()?;
         let mut result = auth
@@ -1100,7 +1363,7 @@ impl HttpTransport {
                 "reused NTLM-over-TLS connection is gone and nothing was sent; opening a new one"
             );
             drop(conn);
-            conn = self.new_conn(host)?;
+            conn = self.new_conn_with_kind(host, ConnKind::NtlmOverTls)?;
             result = auth
                 .send_with_binding(
                     &conn.http,

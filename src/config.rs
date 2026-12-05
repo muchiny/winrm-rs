@@ -287,7 +287,7 @@ pub struct WinrmConfig {
     /// (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`). They
     /// start it by its full path, so `PATH` does not change their interpreter.
     pub env_vars: Vec<(String, String)>,
-    /// Message encryption mode for NTLM and Kerberos (default:
+    /// Message encryption mode for NTLM, Kerberos and Negotiate (default:
     /// [`EncryptionMode::Auto`]).
     ///
     /// Controls whether SOAP message bodies are sealed (encrypted and signed)
@@ -515,10 +515,11 @@ impl std::fmt::Debug for EnvVarNames<'_> {
 
 /// Controls whether message encryption (sealing) is applied to SOAP bodies.
 ///
-/// The mode controls message sealing for [`AuthMethod::Ntlm`] and
-/// [`AuthMethod::Kerberos`], the only methods winrm-rs can seal with. Basic
-/// over plain HTTP requires [`Self::Never`], and [`Self::Always`] is refused
-/// for the methods that cannot seal (Basic, Certificate and CredSSP).
+/// The mode controls message sealing for [`AuthMethod::Ntlm`],
+/// [`AuthMethod::Kerberos`] and [`AuthMethod::Negotiate`], the methods
+/// winrm-rs can seal with. Basic over plain HTTP requires [`Self::Never`], and
+/// [`Self::Always`] is refused for the methods that cannot seal (Basic,
+/// Certificate and CredSSP).
 ///
 /// When using HTTP (not HTTPS), sealing encrypts and signs each SOAP message
 /// to prevent eavesdropping and tampering (MS-WSMV 2.2.9.1): with the NTLM
@@ -595,9 +596,9 @@ impl std::fmt::Debug for EnvVarNames<'_> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EncryptionMode {
-    /// Seal every SOAP body over HTTP (NTLM and Kerberos), and over HTTPS
-    /// when [`WinrmConfig::accept_invalid_certs`] is set; over HTTPS with a
-    /// verified certificate rely on TLS and send them unsealed (default).
+    /// Seal every SOAP body over HTTP (NTLM, Kerberos and Negotiate), and over
+    /// HTTPS when [`WinrmConfig::accept_invalid_certs`] is set; over HTTPS with
+    /// a verified certificate rely on TLS and send them unsealed (default).
     /// Basic, Certificate and CredSSP never seal: they rely on TLS.
     ///
     /// Without certificate verification whoever answers on the HTTPS port
@@ -610,8 +611,8 @@ pub enum EncryptionMode {
     Auto,
     /// Seal every SOAP body, over HTTPS too (inside TLS).
     ///
-    /// NTLM and Kerberos only: with Basic, Certificate or CredSSP, which
-    /// winrm-rs cannot seal, building the client fails with
+    /// NTLM, Kerberos and Negotiate only: with Basic, Certificate or CredSSP,
+    /// which winrm-rs cannot seal, building the client fails with
     /// [`WinrmError::Config`](crate::WinrmError::Config). For those
     /// methods the protection is TLS (HTTPS): use [`Self::Auto`].
     Always,
@@ -627,8 +628,8 @@ pub enum EncryptionMode {
     Never,
 }
 
-/// What a client does when NTLM or Kerberos would authenticate through a
-/// forwarding proxy that does not announce `Proxy-Support:
+/// What a client does when NTLM, Kerberos or Negotiate would authenticate
+/// through a forwarding proxy that does not announce `Proxy-Support:
 /// Session-Based-Authentication`, chosen with
 /// [`WinrmClientBuilder::proxy_session_auth`](crate::WinrmClientBuilder::proxy_session_auth).
 ///
@@ -800,11 +801,14 @@ pub enum AuthMethod {
     Certificate,
     /// CredSSP authentication for double-hop credential delegation (MS-CSSP).
     ///
-    /// Wraps NTLM inside a TLS channel, allowing credentials to be delegated
-    /// to the remote host for accessing network resources. Requires the
-    /// `credssp` cargo feature and HTTPS (`use_tls = true`): building the
-    /// client with `use_tls = false`, or sending a request without the
-    /// feature, fails with
+    /// Wraps SPNEGO authentication inside a TLS channel, allowing credentials
+    /// to be delegated to the remote host for accessing network resources.
+    /// When both `credssp` and `kerberos` features are enabled and a Kerberos
+    /// service ticket is available locally for `HTTP/<host>`, the inner SPNEGO
+    /// exchange negotiates Kerberos (failing closed if the server rejects it);
+    /// otherwise it uses NTLMv2. Requires the `credssp` cargo feature and
+    /// HTTPS (`use_tls = true`): building the client with `use_tls = false`,
+    /// or sending a request without the feature, fails with
     /// [`WinrmError::Config`](crate::WinrmError::Config).
     ///
     /// # Security
@@ -860,6 +864,32 @@ pub enum AuthMethod {
     ///   [`WinrmError::Timeout`](crate::WinrmError::Timeout), never
     ///   `WinrmError::Http`, so it is not retried.
     CredSsp,
+    /// Kerberos with automatic NTLMv2 fallback for heterogeneous fleets.
+    ///
+    /// When the `kerberos` feature is enabled, each new connection or plain
+    /// request first attempts to acquire a Kerberos service ticket locally for
+    /// `HTTP/<host>` (using the system ticket cache from `kinit` / SSPI). If a
+    /// ticket is available, authentication runs with Kerberos (mutual
+    /// authentication, `tls-server-end-point` channel binding over HTTPS,
+    /// Kerberos sealing and `RelatesTo` binding when sealing applies). If no
+    /// ticket is available locally before anything is sent on the wire (for
+    /// example no TGT, an IP target, or a workgroup host not in the KDC), it
+    /// falls back to NTLMv2 using [`WinrmCredentials`], with the same sealing,
+    /// channel binding, certificate pinning, and [`ProxySessionAuth`]
+    /// guarantees as [`AuthMethod::Ntlm`].
+    ///
+    /// **No silent post-wire downgrade**: once a Kerberos service ticket has
+    /// been obtained for the target, a server rejection (`401`), mutual
+    /// authentication failure, or channel-binding mismatch fails closed and
+    /// never falls back to NTLMv2. Note that over plain HTTP
+    /// (`use_tls = false`), an active on-path attacker who blocks KDC traffic
+    /// (port 88) before a service ticket is cached can still force a pre-wire
+    /// fallback to NTLMv2; on untrusted networks prefer HTTPS
+    /// ([`WinrmConfig::https`]) or strict [`AuthMethod::Kerberos`].
+    ///
+    /// When built without the `kerberos` feature, `Negotiate` authenticates
+    /// directly with NTLMv2.
+    Negotiate,
 }
 
 /// Credentials for WinRM authentication.

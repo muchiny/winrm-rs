@@ -718,10 +718,43 @@ pub fn decode_spnego_final(
     crate::asn1::decode_spnego_final(data)
 }
 
+/// Decode all fields of a SPNEGO `NegTokenResp`: `(neg_state, supported_mech,
+/// response_token, mech_list_mic)`.
+#[cfg(feature = "credssp")]
+#[expect(
+    clippy::type_complexity,
+    reason = "flat fuzz return tuple avoiding public SpnegoResp exposure"
+)]
+pub fn decode_spnego_resp(
+    data: &[u8],
+) -> Result<
+    (
+        Option<u8>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    ),
+    crate::error::CredSspError,
+> {
+    let resp = crate::asn1::decode_spnego_resp(data)?;
+    Ok((
+        resp.neg_state,
+        resp.supported_mech,
+        resp.response_token,
+        resp.mech_list_mic,
+    ))
+}
+
 /// Wrap an NTLM Type 1 in a SPNEGO `NegTokenInit`.
 #[cfg(feature = "credssp")]
 pub fn encode_spnego_init(ntlm_token: &[u8]) -> Vec<u8> {
     crate::asn1::encode_spnego_init(ntlm_token)
+}
+
+/// Wrap a Kerberos AP-REQ token in a single-mechanism SPNEGO `NegTokenInit`.
+#[cfg(feature = "credssp")]
+pub fn encode_spnego_init_kerberos(krb_token: &[u8]) -> Vec<u8> {
+    crate::asn1::encode_spnego_init_kerberos(krb_token)
 }
 
 /// Wrap an NTLM Type 3 in a SPNEGO `NegTokenResp`.

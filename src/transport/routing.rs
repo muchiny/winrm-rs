@@ -66,6 +66,14 @@ pub(super) enum Route {
     /// `kerberos` feature, every Kerberos request (its error says the feature
     /// is needed).
     KerberosPlain,
+    /// Negotiate (Kerberos with NTLMv2 fallback) unsealed over HTTPS, on a
+    /// dedicated connection (only compiled when the `kerberos` feature is on).
+    #[cfg(feature = "kerberos")]
+    NegotiateOverTls,
+    /// Negotiate (Kerberos with NTLMv2 fallback) unsealed over plain HTTP on
+    /// the shared client (only compiled when the `kerberos` feature is on).
+    #[cfg(feature = "kerberos")]
+    NegotiatePlain,
 }
 
 impl Route {
@@ -76,13 +84,24 @@ impl Route {
             AuthMethod::Basic => Self::Basic,
             AuthMethod::Certificate => Self::Certificate,
             AuthMethod::CredSsp => Self::CredSsp,
-            AuthMethod::Ntlm if seals => Self::Sealed,
-            AuthMethod::Ntlm if config.use_tls => Self::NtlmOverTls,
-            AuthMethod::Ntlm => Self::NtlmPlain,
             AuthMethod::Kerberos if !cfg!(feature = "kerberos") => Self::KerberosPlain,
-            AuthMethod::Kerberos if seals => Self::Sealed,
+            AuthMethod::Ntlm | AuthMethod::Kerberos | AuthMethod::Negotiate if seals => {
+                Self::Sealed
+            }
             AuthMethod::Kerberos if config.use_tls => Self::KerberosOverTls,
             AuthMethod::Kerberos => Self::KerberosPlain,
+            #[cfg(feature = "kerberos")]
+            AuthMethod::Negotiate if config.use_tls => Self::NegotiateOverTls,
+            #[cfg(feature = "kerberos")]
+            AuthMethod::Negotiate => Self::NegotiatePlain,
+            #[cfg(not(feature = "kerberos"))]
+            AuthMethod::Ntlm | AuthMethod::Negotiate if config.use_tls => Self::NtlmOverTls,
+            #[cfg(not(feature = "kerberos"))]
+            AuthMethod::Ntlm | AuthMethod::Negotiate => Self::NtlmPlain,
+            #[cfg(feature = "kerberos")]
+            AuthMethod::Ntlm if config.use_tls => Self::NtlmOverTls,
+            #[cfg(feature = "kerberos")]
+            AuthMethod::Ntlm => Self::NtlmPlain,
         }
     }
 
@@ -91,8 +110,30 @@ impl Route {
     pub(super) fn needs_conn_slot(self) -> bool {
         match self {
             Self::Sealed | Self::NtlmOverTls | Self::KerberosOverTls => true,
+            #[cfg(feature = "kerberos")]
+            Self::NegotiateOverTls => true,
             Self::CredSsp => cfg!(feature = "credssp"),
             Self::Basic | Self::Certificate | Self::NtlmPlain | Self::KerberosPlain => false,
+            #[cfg(feature = "kerberos")]
+            Self::NegotiatePlain => false,
+        }
+    }
+}
+
+/// Shared Kerberos request limits owned by [`PreparedAuth`] for `Kerberos` and
+/// `Negotiate` clients.
+pub(super) struct KerberosConfig {
+    max_response_bytes: usize,
+    kdc_timeout: Duration,
+    kdc_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl KerberosConfig {
+    fn from_config(config: &WinrmConfig, max_response_bytes: usize) -> Self {
+        Self {
+            max_response_bytes,
+            kdc_timeout: Duration::from_secs(config.operation_timeout_secs.saturating_add(10)),
+            kdc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_KDC_IN_FLIGHT)),
         }
     }
 }
@@ -108,10 +149,11 @@ pub(super) enum PreparedAuth {
     Basic(BasicAuth),
     Certificate(CertificateAuth),
     Ntlm(NtlmAuth),
-    Kerberos {
-        max_response_bytes: usize,
-        kdc_timeout: Duration,
-        kdc_slots: Arc<tokio::sync::Semaphore>,
+    Kerberos(KerberosConfig),
+    #[cfg(feature = "kerberos")]
+    Negotiate {
+        ntlm: NtlmAuth,
+        kerberos: KerberosConfig,
     },
     #[cfg(feature = "credssp")]
     CredSsp(CredSspAuth),
@@ -146,10 +188,25 @@ impl PreparedAuth {
                 max_response_bytes: cap,
                 workstation,
             })),
-            AuthMethod::Kerberos => Ok(Self::Kerberos {
+            #[cfg(not(feature = "kerberos"))]
+            AuthMethod::Negotiate => Ok(Self::Ntlm(NtlmAuth {
+                username: credentials.username,
+                password: Zeroizing::new(credentials.password.expose_secret().to_string()),
+                domain: credentials.domain,
                 max_response_bytes: cap,
-                kdc_timeout: Duration::from_secs(config.operation_timeout_secs.saturating_add(10)),
-                kdc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_KDC_IN_FLIGHT)),
+                workstation,
+            })),
+            AuthMethod::Kerberos => Ok(Self::Kerberos(KerberosConfig::from_config(config, cap))),
+            #[cfg(feature = "kerberos")]
+            AuthMethod::Negotiate => Ok(Self::Negotiate {
+                ntlm: NtlmAuth {
+                    username: credentials.username,
+                    password: Zeroizing::new(credentials.password.expose_secret().to_string()),
+                    domain: credentials.domain,
+                    max_response_bytes: cap,
+                    workstation,
+                },
+                kerberos: KerberosConfig::from_config(config, cap),
             }),
             #[cfg(feature = "credssp")]
             AuthMethod::CredSsp => Ok(Self::CredSsp(CredSspAuth {
@@ -161,6 +218,10 @@ impl PreparedAuth {
                 })?,
                 opts: CredSspConnOptions::from_config(config),
                 dial: credssp_dial,
+                #[cfg(feature = "kerberos")]
+                kdc_timeout: Duration::from_secs(config.operation_timeout_secs.saturating_add(10)),
+                #[cfg(feature = "kerberos")]
+                kdc_slots: Arc::new(tokio::sync::Semaphore::new(MAX_KDC_IN_FLIGHT)),
             })),
             #[cfg(not(feature = "credssp"))]
             AuthMethod::CredSsp => Ok(Self::CredSspUnavailable),
@@ -188,9 +249,20 @@ impl PreparedAuth {
     pub(super) fn ntlm(&self) -> Result<&NtlmAuth, WinrmError> {
         match self {
             Self::Ntlm(auth) => Ok(auth),
+            #[cfg(feature = "kerberos")]
+            Self::Negotiate { ntlm: auth, .. } => Ok(auth),
             _ => Err(WinrmError::Internal(
                 "NTLM route without NTLM authenticator".into(),
             )),
+        }
+    }
+
+    fn kerberos_config(&self) -> Option<&KerberosConfig> {
+        match self {
+            Self::Kerberos(cfg) => Some(cfg),
+            #[cfg(feature = "kerberos")]
+            Self::Negotiate { kerberos: cfg, .. } => Some(cfg),
+            _ => None,
         }
     }
 
@@ -200,12 +272,7 @@ impl PreparedAuth {
     /// `url` is that host up to ASCII case, its spelling is kept, so a
     /// principal registered in a particular case is still named.
     pub(super) fn kerberos(&self, url: &str) -> Result<KerberosAuth, WinrmError> {
-        let Self::Kerberos {
-            max_response_bytes,
-            kdc_timeout,
-            kdc_slots,
-        } = self
-        else {
+        let Some(cfg) = self.kerberos_config() else {
             return Err(WinrmError::Internal(
                 "Kerberos route without Kerberos authenticator".into(),
             ));
@@ -231,9 +298,9 @@ impl PreparedAuth {
         };
         Ok(KerberosAuth {
             service_principal: format!("HTTP/{host}"),
-            max_response_bytes: *max_response_bytes,
-            kdc_timeout: *kdc_timeout,
-            kdc_slots: Arc::clone(kdc_slots),
+            max_response_bytes: cfg.max_response_bytes,
+            kdc_timeout: cfg.kdc_timeout,
+            kdc_slots: Arc::clone(&cfg.kdc_slots),
         })
     }
 
@@ -248,18 +315,20 @@ impl PreparedAuth {
     }
 }
 
-/// Whether requests under `config` are sealed (NTLM and Kerberos only):
+/// Whether requests under `config` are sealed (NTLM, Kerberos and Negotiate):
 /// `EncryptionMode::Auto` seals over plain HTTP, and over HTTPS when the
 /// certificate is not verified (`accept_invalid_certs`: the server is not
 /// authenticated, so TLS alone does not keep the bodies from whoever
 /// answers); `Always` seals over HTTPS too, `Never` never.
 pub(super) fn seals_for(config: &WinrmConfig) -> bool {
-    matches!(config.auth_method, AuthMethod::Ntlm | AuthMethod::Kerberos)
-        && match config.encryption {
-            EncryptionMode::Always => true,
-            EncryptionMode::Never => false,
-            EncryptionMode::Auto => !config.use_tls || config.accept_invalid_certs,
-        }
+    matches!(
+        config.auth_method,
+        AuthMethod::Ntlm | AuthMethod::Kerberos | AuthMethod::Negotiate
+    ) && match config.encryption {
+        EncryptionMode::Always => true,
+        EncryptionMode::Never => false,
+        EncryptionMode::Auto => !config.use_tls || config.accept_invalid_certs,
+    }
 }
 
 /// The slot a dedicated route was given: always `Some` from
@@ -273,6 +342,7 @@ pub(super) fn method_name(method: &AuthMethod) -> &'static str {
     match method {
         AuthMethod::Ntlm => "NTLM",
         AuthMethod::Kerberos => "Kerberos",
+        AuthMethod::Negotiate => "Negotiate",
         AuthMethod::Basic => "Basic",
         AuthMethod::Certificate => "Certificate",
         AuthMethod::CredSsp => "CredSSP",
@@ -372,12 +442,15 @@ pub(super) fn check_encryption_policy(config: &WinrmConfig) -> Result<(), WinrmE
         ));
     }
     if config.encryption == EncryptionMode::Always
-        && !matches!(config.auth_method, AuthMethod::Ntlm | AuthMethod::Kerberos)
+        && !matches!(
+            config.auth_method,
+            AuthMethod::Ntlm | AuthMethod::Kerberos | AuthMethod::Negotiate
+        )
     {
         return Err(WinrmError::Config(format!(
-            "EncryptionMode::Always: winrm-rs seals SOAP bodies only with NTLM and \
-             Kerberos and does not seal {}; use EncryptionMode::Auto, where HTTPS protects \
-             the bodies",
+            "EncryptionMode::Always: winrm-rs seals SOAP bodies only with NTLM, \
+             Kerberos and Negotiate and does not seal {}; use EncryptionMode::Auto, \
+             where HTTPS protects the bodies",
             method_name(&config.auth_method)
         )));
     }
@@ -413,6 +486,19 @@ pub(super) fn load_client_auth(config: &WinrmConfig) -> Result<Option<ClientAuth
     crate::tls::load_client_auth_cert(cert_path, key_path).map(Some)
 }
 
+/// Emit the plain-HTTP NTLM warning (called at construction for `Ntlm` and
+/// non-`kerberos` `Negotiate`, or on runtime NTLM fallback for `Negotiate`).
+pub(super) fn warn_ntlm_over_http(config: &WinrmConfig) {
+    tracing::warn!(
+        target: "winrm_rs::ntlm_over_http",
+        sealed = config.encryption != EncryptionMode::Never,
+        "NTLM over plain HTTP: the handshake does not authenticate the server and is \
+         not bound to the connection, so a party on the network path can relay it, \
+         or record it to guess the password offline; sealing protects only the SOAP \
+         bodies. Use HTTPS (the default, WinrmConfig::https()) or Kerberos"
+    );
+}
+
 /// Warns about what Basic and NTLM leave unprotected over plain HTTP.
 pub(super) fn warn_plain_http(config: &WinrmConfig) {
     if config.use_tls {
@@ -424,15 +510,10 @@ pub(super) fn warn_plain_http(config: &WinrmConfig) {
              use HTTPS in production"
         );
     }
-    if matches!(config.auth_method, AuthMethod::Ntlm) {
-        tracing::warn!(
-            target: "winrm_rs::ntlm_over_http",
-            sealed = config.encryption != EncryptionMode::Never,
-            "NTLM over plain HTTP: the handshake does not authenticate the server and is \
-             not bound to the connection, so a party on the network path can relay it, \
-             or record it to guess the password offline; sealing protects only the SOAP \
-             bodies. Use HTTPS (the default, WinrmConfig::https()) or Kerberos"
-        );
+    if matches!(config.auth_method, AuthMethod::Ntlm)
+        || (!cfg!(feature = "kerberos") && matches!(config.auth_method, AuthMethod::Negotiate))
+    {
+        warn_ntlm_over_http(config);
     }
 }
 

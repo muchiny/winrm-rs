@@ -80,9 +80,26 @@ pub(super) const MAX_CONNS_IN_FLIGHT_TOTAL: usize = 128;
 /// or dropped mid-exchange (cancellation), is discarded with its session.
 /// The pool holds boxes, so checking a connection in and out moves a pointer,
 /// not the session's key material.
+/// Dedicated-connection authentication mode stored in [`AuthConn::kind`] so
+/// pooled unsealed Kerberos-over-TLS and NTLM-over-TLS connections never mix
+/// under [`AuthMethod::Negotiate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConnKind {
+    /// Sealed NTLM or Kerberos connection (`session.is_some()`).
+    Sealed,
+    /// Unsealed Kerberos over HTTPS (`session.is_none()`, sends plain bodies
+    /// on the authenticated connection).
+    KerberosOverTls,
+    /// Unsealed NTLM over HTTPS (`session.is_none()`, drives per-request NTLM
+    /// with channel binding).
+    NtlmOverTls,
+}
+
 pub(super) struct AuthConn {
     /// [`host_key`] of the host this connection was opened for.
     pub(super) host: String,
+    /// Authentication mode this dedicated connection was established for.
+    pub(super) kind: ConnKind,
     pub(super) http: reqwest::Client,
     /// Certificates this client's verifier accepted (HTTPS). TLS session
     /// resumption is off, so every new connection of this client is
@@ -352,14 +369,12 @@ impl ConnPool {
     }
 
     /// Check out the most recently used idle dedicated connection to `host`
-    /// (sealed or not), closing those idle for longer than [`CONN_MAX_IDLE`].
-    pub(super) fn take_conn(&self, host: &str, sealed: bool) -> Option<Box<AuthConn>> {
+    /// matching `kind`, closing those idle for longer than [`CONN_MAX_IDLE`].
+    pub(super) fn take_conn(&self, host: &str, kind: ConnKind) -> Option<Box<AuthConn>> {
         let key = host_key(host);
         let mut pool = self.idle_guard();
         pool.retain(|c| c.idle_since.elapsed() < CONN_MAX_IDLE);
-        let at = pool
-            .iter()
-            .rposition(|c| c.host == key && c.session.is_some() == sealed)?;
+        let at = pool.iter().rposition(|c| c.host == key && c.kind == kind)?;
         Some(pool.remove(at))
     }
 

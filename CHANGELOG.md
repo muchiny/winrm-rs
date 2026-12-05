@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`AuthMethod::Negotiate`**: heterogeneous-fleet authentication that selects
+  Kerberos when the `kerberos` feature is enabled and a valid service ticket
+  for `HTTP/<host>` is available locally, otherwise falling back to NTLMv2
+  using `WinrmCredentials` with the same sealing, `tls-server-end-point`
+  channel binding, certificate pinning, and `ProxySessionAuth` guarantees.
+  Fails closed on any post-wire Kerberos rejection (no silent downgrade to
+  NTLM).
+- **Kerberos inside CredSSP & CredSSP stabilization**
+  (`all(feature = "credssp", feature = "kerberos")`): attempts single-mechanism
+  Kerberos SPNEGO inside the CredSSP inner TLS 1.2 channel when a service
+  ticket for `HTTP/<host>` is available locally, verifying the server `AP-REP`
+  and sealing `pubKeyAuth` / `TSCredentials` with RFC 4121 GSS-API wrap tokens
+  before falling back pre-wire to NTLMv2. Removed the *experimental* qualifier
+  from `credssp` after live validation against both workgroup (Server
+  2016–2025) and Active Directory domain controller targets.
 - **High-level streaming API**: `CommandStream`, `StreamEvent`
   (`Stdout(String)`, `Stderr(String)`, `Exited(Option<i32>)`,
   `#[non_exhaustive]`), `Shell::stream_command`, and

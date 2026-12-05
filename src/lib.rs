@@ -1,7 +1,8 @@
 //! Async `WinRM` (WS-Management) client for Rust.
 //!
 //! Provides remote command execution on Windows hosts via the `WinRM` protocol
-//! with `NTLMv2`, Basic, Kerberos, Certificate and `CredSSP` authentication support.
+//! with `NTLMv2`, Basic, Kerberos, Negotiate, Certificate and `CredSSP`
+//! authentication support.
 //!
 //! # Architecture
 //!
@@ -49,7 +50,8 @@
 //! | `NTLMv2` | [`AuthMethod::Ntlm`] | Three-step handshake (negotiate / challenge / authenticate). Default. Authenticates the client only: over plain HTTP the handshake can be relayed, or recorded to guess the password offline (sealing protects the bodies, not the handshake); on untrusted networks use HTTPS with certificate validation (channel binding) or Kerberos. See [`WinrmConfig`] (Security). |
 //! | Kerberos | [`AuthMethod::Kerberos`] | Raw Kerberos GSS-API tokens (not SPNEGO) under the `Negotiate` HTTP scheme, via the system Kerberos library. Messages sealed with the Kerberos context over HTTP, and over HTTPS with [`WinrmConfig::accept_invalid_certs`] (see [`EncryptionMode`]); over HTTPS, channel binding to the probe's certificate, pinned for the connection's life. Requires `kerberos` feature + `kinit`. Windows clients: SSPI path built by the `kerberos-windows` CI job, not tested live; `EncryptionMode::Never` is the way back. |
 //! | Certificate | [`AuthMethod::Certificate`] | TLS client certificate; requires `use_tls = true` (building the client fails with [`WinrmError::Config`] otherwise). Set `client_cert_pem` and `client_key_pem` on config. |
-//! | `CredSSP` | [`AuthMethod::CredSsp`] | Delegates the user's credentials to the host (double hop). Requires the `credssp` feature and `use_tls = true` with a verified certificate: it refuses [`WinrmConfig::accept_invalid_certs`], so pin the certificate or add a root. |
+//! | `CredSSP` | [`AuthMethod::CredSsp`] | Delegates the user's credentials to the host (double hop), using Kerberos inside SPNEGO when combined with `kerberos` and a local ticket is available, otherwise `NTLMv2`. Requires the `credssp` feature and `use_tls = true` with a verified certificate: it refuses [`WinrmConfig::accept_invalid_certs`], so pin the certificate or add a root. |
+//! | Negotiate | [`AuthMethod::Negotiate`] | Heterogeneous-fleet auth: selects Kerberos when the `kerberos` feature is enabled and a local ticket for `HTTP/<host>` is available, otherwise falls back pre-wire to `NTLMv2` with the same sealing, CBT, and pinning guarantees (no post-wire downgrade). |
 //!
 //! # Error handling
 //!
@@ -98,8 +100,10 @@
 //!   plain-HTTP client that opted in with
 //!   [`use_env_proxy`](WinrmClientBuilder::use_env_proxy), an environment
 //!   variable that is not a usable proxy URL, which is ignored). At run time:
-//!   a proxy that does not announce session-based authentication (once per
-//!   endpoint), a shell dropped without `close`, a retry, and, on a client
+//!   a plain-HTTP `NTLMv2` fallback under [`AuthMethod::Negotiate`] (once per
+//!   transport, under `winrm_rs::ntlm_over_http`), a proxy that does not
+//!   announce session-based authentication (once per endpoint), a shell
+//!   dropped without `close`, a retry, and, on a client
 //!   that left the port to its HTTPS default and goes through no proxy, a
 //!   hint naming `WinrmConfig::http()` once per call that fails to connect
 //!   (a host name that does not resolve included). The NTLM one has its own
@@ -121,16 +125,19 @@
 //! # Cargo features
 //!
 //! - **`kerberos`** -- Enables Kerberos authentication via `cross-krb5`.
-//! - **`credssp`** -- *Experimental.* Enables `CredSSP` authentication for
-//!   double-hop delegation. Links the host's OpenSSL through `openssl-sys`
-//!   (required because Microsoft's `CredSSP` server has proven incompatible
-//!   with `rustls` in-memory TLS — see `src/auth/credssp/tls.rs`).
+//! - **`credssp`** -- Enables `CredSSP` authentication for double-hop
+//!   delegation (negotiates Kerberos inside SPNEGO when combined with
+//!   `kerberos` and a local ticket is available, otherwise NTLMv2). Links the
+//!   host's OpenSSL through `openssl-sys` (required because Microsoft's
+//!   `CredSSP` server has proven incompatible with `rustls` in-memory TLS —
+//!   see `src/auth/credssp/tls.rs`).
 //!   The inner `CredSSP` TLS client parses server-controlled records before
 //!   authentication, so that library must still receive security fixes
 //!   (README, "`credssp` and the host OpenSSL").
-//!   Validated end-to-end against Windows Server 2016, 2019, 2022 and
-//!   2025; not against Server 2012 R2, whose HTTPS listener shares no
-//!   cipher suite with `rustls`.
+//!   Validated end-to-end against Windows Server 2016, 2019, 2022 and 2025
+//!   (workgroup and Active Directory domain controller, both NTLMv2 and
+//!   Kerberos-inside-CredSSP); not against Server 2012 R2, whose HTTPS
+//!   listener shares no cipher suite with `rustls`.
 //!   Delegates your cleartext password to the target: use it only toward
 //!   hosts you trust as much as the account.
 //!

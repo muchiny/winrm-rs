@@ -177,6 +177,26 @@ fn acceptor_sealed_token_is_accepted() {
 }
 
 #[test]
+fn check_acceptor_wrap_header_accepts_sealed_acceptor_and_refuses_bad_tokens() {
+    assert!(check_acceptor_wrap_header(&acceptor_token(0x07, 0)).is_ok());
+    assert!(check_acceptor_wrap_header(&acceptor_token(0x03, 1)).is_ok());
+    // Signed-only (not sealed), initiator-flagged, non-zero EC, short, and non-RFC-4121 tokens fail.
+    assert!(check_acceptor_wrap_header(&acceptor_token(0x05, 0)).is_err());
+    assert!(check_acceptor_wrap_header(&acceptor_token(0x06, 0)).is_err());
+    let mut nonzero_ec = acceptor_token(0x07, 0);
+    nonzero_ec[4..6].copy_from_slice(&16u16.to_be_bytes());
+    let err = check_acceptor_wrap_header(&nonzero_ec).unwrap_err();
+    assert!(
+        matches!(&err, WinrmError::Protocol(m) if m.contains("extra count (EC)")),
+        "{err:?}"
+    );
+    assert!(check_acceptor_wrap_header(&acceptor_token(0x07, 0)[..15]).is_err());
+    let mut wrong_id = acceptor_token(0x07, 0);
+    wrong_id[..2].copy_from_slice(&[0x04, 0x04]);
+    assert!(check_acceptor_wrap_header(&wrong_id).is_err());
+}
+
+#[test]
 fn acceptor_sealed_windows_layout_is_accepted() {
     let bytes = sealed_bytes(&acceptor_token(0x07, 0), 10);
     assert_eq!(bytes.len(), 70);

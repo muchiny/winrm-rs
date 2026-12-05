@@ -65,6 +65,10 @@ fn mock_auth(tls: CredSspTls, max_response_bytes: usize) -> CredSspAuth {
             user_agent: "winrm-rs/test".into(),
         },
         dial: Arc::new(CredSspDial::Direct),
+        #[cfg(feature = "kerberos")]
+        kdc_timeout: Duration::from_secs(10),
+        #[cfg(feature = "kerberos")]
+        kdc_slots: Arc::new(tokio::sync::Semaphore::new(4)),
     }
 }
 
@@ -297,15 +301,26 @@ async fn credssp_live_connection_keeps_the_context() {
         tls: Arc::clone(tls),
         opts: opts.clone(),
         dial: Arc::clone(dial),
+        #[cfg(feature = "kerberos")]
+        kdc_timeout: Duration::from_secs(10),
+        #[cfg(feature = "kerberos")]
+        kdc_slots: Arc::new(tokio::sync::Semaphore::new(4)),
     };
 
     let mut conn = CredSspConnection::connect(&endpoint, tls, dial, opts)
         .await
         .unwrap();
     let create = crate::soap::create_shell_request(&url, &config);
-    let round5 = handshake::authenticate(&mut conn, &auth, &endpoint, &create)
-        .await
-        .unwrap();
+    let round5 = handshake::authenticate(
+        &mut conn,
+        &auth,
+        &endpoint,
+        &create,
+        #[cfg(feature = "kerberos")]
+        None,
+    )
+    .await
+    .unwrap();
     let resp = conn.post(Some(&round5), &create).await.unwrap();
     let body = String::from_utf8_lossy(&resp.body).into_owned();
     assert_eq!(resp.status, 200, "create: {body}");
@@ -327,7 +342,15 @@ async fn credssp_live_connection_keeps_the_context() {
         let cleanup = async {
             let mut fresh =
                 CredSspConnection::connect(&endpoint, tls, dial, auth.opts.clone()).await?;
-            let token = handshake::authenticate(&mut fresh, &auth, &endpoint, &delete).await?;
+            let token = handshake::authenticate(
+                &mut fresh,
+                &auth,
+                &endpoint,
+                &delete,
+                #[cfg(feature = "kerberos")]
+                None,
+            )
+            .await?;
             fresh.post(Some(&token), &delete).await
         };
         match cleanup.await {

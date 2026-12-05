@@ -417,3 +417,59 @@ async fn kdc_sealed_roundtrip_unseals_an_acceptor_wrap() {
         "the Create crossed in plaintext"
     );
 }
+
+/// `AuthMethod::Negotiate` selects Kerberos when a valid service ticket exists
+/// for the target (verified by passing empty NTLM credentials that could never
+/// authenticate via NTLM), for both sealed (`Auto`) and unsealed (`Never`).
+#[tokio::test]
+#[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+async fn kdc_negotiate_selects_kerberos_when_ticket_present() {
+    for encryption in [EncryptionMode::Auto, EncryptionMode::Never] {
+        let (server, acceptor) = serve(None).await;
+        let config = WinrmConfig {
+            port: Some(server.address().port()),
+            use_tls: false,
+            auth_method: AuthMethod::Negotiate,
+            encryption: encryption.clone(),
+            connect_timeout_secs: 10,
+            operation_timeout_secs: 10,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cli = WinrmClient::new(config, WinrmCredentials::new("", "", "")).expect("client");
+        let shell = cli.create_shell("127.0.0.1").await;
+        acceptor.assert_no_problem();
+        assert_eq!(shell.expect("create_shell"), "S1", "{encryption:?}");
+        assert_eq!(acceptor.soap().len(), 1, "{encryption:?}");
+    }
+}
+
+/// Once `AuthMethod::Negotiate` acquires a Kerberos ticket and sends the
+/// AP-REQ, a bad server AP-REP fails closed rather than silently downgrading
+/// to NTLMv2.
+#[tokio::test]
+#[ignore = "needs the KDC of scripts/ci-kdc.sh"]
+async fn kdc_negotiate_refuses_downgrade_on_bad_ap_rep() {
+    let foreign = ap_rep_of_another_context();
+    for encryption in [EncryptionMode::Auto, EncryptionMode::Never] {
+        let (server, acceptor) = serve(Some(foreign.clone())).await;
+        let config = WinrmConfig {
+            port: Some(server.address().port()),
+            use_tls: false,
+            auth_method: AuthMethod::Negotiate,
+            encryption: encryption.clone(),
+            connect_timeout_secs: 10,
+            operation_timeout_secs: 10,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cli = WinrmClient::new(config, WinrmCredentials::new("user", "pass", "WINRM"))
+            .expect("client");
+        let err = cli.create_shell("127.0.0.1").await.unwrap_err();
+        acceptor.assert_no_problem();
+        assert!(
+            matches!(&err, WinrmError::Authentication(m) if m.contains("Kerberos mutual authentication failed")),
+            "{encryption:?}: expected Kerberos mutual auth error (no NTLM downgrade), got {err:?}"
+        );
+    }
+}

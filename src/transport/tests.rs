@@ -5978,7 +5978,13 @@ async fn sealing_handshake_is_bounded_as_a_whole() {
     let url = transport.endpoint("127.0.0.1");
     let start = std::time::Instant::now();
     let err = transport
-        .open_authenticated_conn("127.0.0.1", &url, Duration::from_secs(1))
+        .open_authenticated_conn(
+            "127.0.0.1",
+            &url,
+            ConnKind::Sealed,
+            Duration::from_secs(1),
+            false,
+        )
         .await
         .err()
         .expect("stalled handshake");
@@ -7661,4 +7667,140 @@ fn basic_auth_rejects_colon_in_username_at_construction() {
         !captured.contains("cleartext"),
         "refused build must not emit plain-HTTP warning: {captured}"
     );
+}
+
+#[test]
+fn negotiate_routing_and_encryption_policy() {
+    let http_auto = WinrmConfig {
+        auth_method: AuthMethod::Negotiate,
+        ..WinrmConfig::http()
+    };
+    assert!(seals_for(&http_auto));
+    assert_eq!(Route::for_config(&http_auto), Route::Sealed);
+    assert!(Route::for_config(&http_auto).needs_conn_slot());
+
+    let http_never = WinrmConfig {
+        auth_method: AuthMethod::Negotiate,
+        encryption: EncryptionMode::Never,
+        ..WinrmConfig::http()
+    };
+    assert!(!seals_for(&http_never));
+    #[cfg(feature = "kerberos")]
+    let expected_plain = Route::NegotiatePlain;
+    #[cfg(not(feature = "kerberos"))]
+    let expected_plain = Route::NtlmPlain;
+    assert_eq!(Route::for_config(&http_never), expected_plain);
+    assert!(!Route::for_config(&http_never).needs_conn_slot());
+
+    let https_auto = WinrmConfig {
+        auth_method: AuthMethod::Negotiate,
+        ..WinrmConfig::https()
+    };
+    assert!(!seals_for(&https_auto));
+    #[cfg(feature = "kerberos")]
+    let expected_tls = Route::NegotiateOverTls;
+    #[cfg(not(feature = "kerberos"))]
+    let expected_tls = Route::NtlmOverTls;
+    assert_eq!(Route::for_config(&https_auto), expected_tls);
+    assert!(Route::for_config(&https_auto).needs_conn_slot());
+
+    let https_always = WinrmConfig {
+        auth_method: AuthMethod::Negotiate,
+        encryption: EncryptionMode::Always,
+        ..WinrmConfig::https()
+    };
+    assert!(seals_for(&https_always));
+    assert_eq!(Route::for_config(&https_always), Route::Sealed);
+    let transport =
+        HttpTransport::new(https_always, WinrmCredentials::new(USER, PASS, "")).unwrap();
+    assert_eq!(transport.ntlm_auth().username, USER);
+    #[cfg(feature = "kerberos")]
+    assert_eq!(
+        transport
+            .kerberos_auth("https://dc.winrm.test:5986/wsman")
+            .unwrap()
+            .service_principal,
+        "HTTP/dc.winrm.test"
+    );
+    assert_eq!(method_name(&AuthMethod::Negotiate), "Negotiate");
+}
+
+/// Without a Kerberos ticket (loopback IP / no TGT), `AuthMethod::Negotiate`
+/// falls back seamlessly to NTLMv2 for both sealed and unsealed HTTP requests,
+/// and logs the plain-HTTP NTLM warning at most once per transport.
+#[tokio::test]
+async fn negotiate_falls_back_to_ntlm_over_http_sealed_and_plain() {
+    for encryption in [EncryptionMode::Auto, EncryptionMode::Never] {
+        let (logs, _guard) = capture_logs();
+        let (_server, fake, transport, host) = sealed_setup_with(|c| {
+            c.auth_method = AuthMethod::Negotiate;
+            c.encryption = encryption.clone();
+        })
+        .await;
+        for _ in 0..3 {
+            let reply = transport
+                .send_soap_with_retry(&host, "<soap/>".into())
+                .await
+                .expect("Negotiate fallback to NTLM");
+            assert!(!reply.is_empty(), "{encryption:?}: {reply}");
+        }
+        assert!(
+            fake.log()
+                .iter()
+                .any(|e| matches!(e, Event::Negotiate | Event::Authenticate { .. })),
+            "{encryption:?}: expected NTLM handshake events, got {:?}",
+            fake.log()
+        );
+        let warn_count = logs.text().matches("NTLM over plain HTTP").count();
+        assert_eq!(
+            warn_count, 1,
+            "{encryption:?}: expected plain-HTTP NTLM warning once per transport, got {warn_count}"
+        );
+    }
+}
+
+/// Without a Kerberos ticket, `AuthMethod::Negotiate` over HTTPS falls back to
+/// NTLMv2 with valid channel binding and pinned certificate across multiple
+/// consecutive requests without sending any extra probe or mixing pooled
+/// `NtlmOverTls` connections into `KerberosOverTls`.
+#[tokio::test]
+async fn negotiate_falls_back_to_ntlm_over_https_with_cbt() {
+    use crate::test_pki::{EC_CERT_PEM, EC_KEY_PKCS8_PEM};
+    let (port, seen) = spawn_ntlm_tls_server(EC_CERT_PEM, EC_KEY_PKCS8_PEM);
+    let tls_opts = pinned(&[&sha256_hex(EC_CERT_PEM)]);
+    let config = WinrmConfig {
+        auth_method: AuthMethod::Negotiate,
+        use_tls: true,
+        accept_invalid_certs: false,
+        port: Some(port),
+        encryption: EncryptionMode::Auto,
+        operation_timeout_secs: 10,
+        ..Default::default()
+    };
+    let transport = HttpTransport::new_with(
+        config,
+        WinrmCredentials::new(USER, PASS, ""),
+        TransportOptions {
+            tls: tls_opts,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for req_idx in 1..=2 {
+        let reply = transport
+            .send_soap_with_retry("127.0.0.1", "<soap/>".into())
+            .await
+            .expect("Negotiate HTTPS fallback to NTLM");
+        assert!(!reply.is_empty(), "request {req_idx}: {reply}");
+        // Pooled NTLM-over-TLS connection must never match `KerberosOverTls`.
+        assert!(
+            transport
+                .pool
+                .take_conn("127.0.0.1", ConnKind::KerberosOverTls)
+                .is_none(),
+            "request {req_idx}: NtlmOverTls connection leaked into KerberosOverTls pool"
+        );
+    }
+    // Exactly 2 NTLM Type 3 exchanges (no extra Kerberos endpoint probes).
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }

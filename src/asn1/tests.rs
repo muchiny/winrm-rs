@@ -447,6 +447,53 @@ fn decode_spnego_token_unknown_outer_tag() {
 }
 
 #[test]
+fn encode_spnego_init_kerberos_wraps_krb5_oid_and_token() {
+    let ap_req = b"\x60\x10fake-krb5-ap-req";
+    let init = encode_spnego_init_kerberos(ap_req);
+    assert_eq!(init[0], 0x60);
+    // Contains SPNEGO OID and Kerberos V5 OID (not NTLM OID).
+    assert!(init.windows(SPNEGO_OID.len()).any(|w| w == SPNEGO_OID));
+    assert!(init.windows(KRB5_OID.len()).any(|w| w == KRB5_OID));
+    assert!(!init.windows(NTLM_OID.len()).any(|w| w == NTLM_OID));
+    assert_eq!(decode_spnego_token(&init).unwrap(), ap_req);
+}
+
+#[test]
+fn is_kerberos_oid_matches_rfc4121_and_ms_alias_only() {
+    assert!(is_kerberos_oid(KRB5_OID));
+    assert!(is_kerberos_oid(MS_KRB5_OID));
+    assert!(!is_kerberos_oid(NTLM_OID));
+    assert!(!is_kerberos_oid(SPNEGO_OID));
+    assert!(!is_kerberos_oid(&[]));
+}
+
+#[test]
+fn decode_spnego_resp_reads_all_fields_and_rejects_bad_oid() {
+    let mut fields = Vec::new();
+    fields.extend_from_slice(&encode_context_tag(0, &[TAG_ENUM, 0x01, 0x00]));
+    fields.extend_from_slice(&encode_context_tag(1, KRB5_OID));
+    fields.extend_from_slice(&encode_context_tag(2, &encode_octet_string(b"ap-rep")));
+    fields.extend_from_slice(&encode_context_tag(3, &encode_octet_string(b"mic")));
+    let raw = encode_context_tag(1, &encode_sequence(&fields));
+    let parsed = decode_spnego_resp(&raw).unwrap();
+    assert_eq!(parsed.neg_state, Some(NEG_STATE_ACCEPT_COMPLETED));
+    assert_eq!(parsed.supported_mech.as_deref(), Some(KRB5_OID));
+    assert_eq!(parsed.response_token.as_deref(), Some(&b"ap-rep"[..]));
+    assert_eq!(parsed.mech_list_mic.as_deref(), Some(&b"mic"[..]));
+
+    // supportedMech carrying an OCTET STRING instead of an OID must fail.
+    let bad_mech = encode_context_tag(
+        1,
+        &encode_sequence(&encode_context_tag(1, &encode_octet_string(b"not-an-oid"))),
+    );
+    let err = decode_spnego_resp(&bad_mech).unwrap_err();
+    assert!(
+        matches!(&err, CredSspError::Asn1Decode(m) if m.contains("supportedMech must be OID")),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn encode_spnego_response_with_mech_list_mic() {
     // Drives the line `if let Some(mic) = mech_list_mic` branch.
     let mic = vec![0u8; 16];

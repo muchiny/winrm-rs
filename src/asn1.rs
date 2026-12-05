@@ -10,6 +10,7 @@ use crate::error::CredSspError;
 const TAG_SEQUENCE: u8 = 0x30;
 const TAG_OCTET_STRING: u8 = 0x04;
 const TAG_INTEGER: u8 = 0x02;
+const TAG_OID: u8 = 0x06;
 const TAG_ENUM: u8 = 0x0A;
 #[cfg(any(test, feature = "__internal"))]
 const TAG_BIT_STRING: u8 = 0x03;
@@ -19,6 +20,16 @@ const SPNEGO_OID: &[u8] = &[0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
 // NTLM mechanism OID: 1.3.6.1.4.1.311.2.2.10
 const NTLM_OID: &[u8] = &[
     0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+];
+// Kerberos V5 mechanism OID (RFC 4121): 1.2.840.113554.1.2.2
+#[cfg(any(feature = "kerberos", feature = "__internal", test))]
+const KRB5_OID: &[u8] = &[
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
+];
+// Legacy Microsoft Kerberos V5 OID alias: 1.2.840.48018.1.2.2
+#[cfg(any(feature = "kerberos", test))]
+const MS_KRB5_OID: &[u8] = &[
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02,
 ];
 
 /// Parsed `TSRequest` structure.
@@ -237,14 +248,14 @@ pub(crate) fn encode_ts_credentials(
     out
 }
 
-/// Wrap an NTLM Type 1 message in SPNEGO `NegTokenInit` (RFC 4178).
+/// Wrap a single-mechanism initial token in SPNEGO `NegTokenInit` (RFC 4178).
 ///
-/// Produces: `APPLICATION[0] { OID(SPNEGO), NegTokenInit{mechTypes: [NTLM], mechToken: ntlm_type1} }`
-pub(crate) fn encode_spnego_init(ntlm_token: &[u8]) -> Vec<u8> {
-    // mechTypes: SEQUENCE OF OID = { NTLM_OID }
-    let mech_types = encode_context_tag(0, &encode_sequence(NTLM_OID));
+/// Produces: `APPLICATION[0] { OID(SPNEGO), NegTokenInit{mechTypes: [mech_oid], mechToken: token} }`
+fn encode_spnego_init_mech(mech_oid: &[u8], mech_token: &[u8]) -> Vec<u8> {
+    // mechTypes: SEQUENCE OF OID = { mech_oid }
+    let mech_types = encode_context_tag(0, &encode_sequence(mech_oid));
     // mechToken: [2] OCTET STRING
-    let mech_token = encode_context_tag(2, &encode_octet_string(ntlm_token));
+    let mech_token = encode_context_tag(2, &encode_octet_string(mech_token));
 
     // NegTokenInit ::= SEQUENCE { mechTypes, mechToken }
     let mut neg_init_contents = Vec::new();
@@ -257,6 +268,30 @@ pub(crate) fn encode_spnego_init(ntlm_token: &[u8]) -> Vec<u8> {
     gss_contents.extend_from_slice(SPNEGO_OID);
     gss_contents.extend_from_slice(&neg_token_init);
     encode_tlv(0x60, &gss_contents)
+}
+
+/// Wrap an NTLM Type 1 message in SPNEGO `NegTokenInit` (RFC 4178).
+///
+/// Produces: `APPLICATION[0] { OID(SPNEGO), NegTokenInit{mechTypes: [NTLM], mechToken: ntlm_type1} }`
+pub(crate) fn encode_spnego_init(ntlm_token: &[u8]) -> Vec<u8> {
+    encode_spnego_init_mech(NTLM_OID, ntlm_token)
+}
+
+/// Wrap a Kerberos GSS-API AP-REQ token in SPNEGO `NegTokenInit` (RFC 4178).
+///
+/// Offers only `KRB5_OID` (`1.2.840.113554.1.2.2`) with the optimistic
+/// `mechToken` so an accepting Kerberos server completes in one round with
+/// `accept-completed` and no `mechListMIC` (RFC 4178 §5 case II).
+#[cfg(any(feature = "kerberos", feature = "__internal", test))]
+pub(crate) fn encode_spnego_init_kerberos(krb_token: &[u8]) -> Vec<u8> {
+    encode_spnego_init_mech(KRB5_OID, krb_token)
+}
+
+/// Whether `oid_tlv` (a DER OID TLV: tag `0x06`, length, value) names Kerberos
+/// V5 (standard RFC 4121 OID or legacy Microsoft Kerberos OID alias).
+#[cfg(any(feature = "kerberos", test))]
+pub(crate) fn is_kerberos_oid(oid_tlv: &[u8]) -> bool {
+    oid_tlv == KRB5_OID || oid_tlv == MS_KRB5_OID
 }
 
 /// Wrap an NTLM Type 3 message in SPNEGO `NegTokenResp` (RFC 4178).
@@ -634,16 +669,25 @@ pub(crate) fn decode_spnego_mech_list_mic(data: &[u8]) -> Result<Option<Vec<u8>>
 /// negState `accept-completed` (RFC 4178 §4.2.2).
 pub(crate) const NEG_STATE_ACCEPT_COMPLETED: u8 = 0;
 
-/// Decode the server's final SPNEGO `NegTokenResp` into its `negState` and
-/// `mechListMIC` (`[0] ENUMERATED`, `[3] OCTET STRING`).
+/// Parsed fields of a SPNEGO `NegTokenResp` (RFC 4178 §4.2.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpnegoResp {
+    /// `[0] negState ENUMERATED` (0 = accept-completed, 1 = accept-incomplete,
+    /// 2 = reject, 3 = request-mic).
+    pub(crate) neg_state: Option<u8>,
+    /// `[1] supportedMech OBJECT IDENTIFIER` as a complete DER TLV.
+    pub(crate) supported_mech: Option<Vec<u8>>,
+    /// `[2] responseToken OCTET STRING` value bytes.
+    pub(crate) response_token: Option<Vec<u8>>,
+    /// `[3] mechListMIC OCTET STRING` value bytes.
+    pub(crate) mech_list_mic: Option<Vec<u8>>,
+}
+
+/// Strictly decode a SPNEGO `NegTokenResp` (`[1] SEQUENCE`).
 ///
-/// The SEQUENCE is walked strictly: every field goes through [`read_tlv`], so
-/// a truncated or malformed field, duplicate tag, or trailing bytes are errors,
-/// never "absent". `[0]` must hold an ENUMERATED with exactly one content byte
-/// and `[3]` an OCTET STRING; other distinct fields are skipped.
-pub(crate) fn decode_spnego_final(
-    data: &[u8],
-) -> Result<(Option<u8>, Option<Vec<u8>>), CredSspError> {
+/// Every field goes through [`read_tlv`], so a truncated or malformed field,
+/// duplicate tag, or trailing bytes are errors, never "absent".
+pub(crate) fn decode_spnego_resp(data: &[u8]) -> Result<SpnegoResp, CredSspError> {
     let (tag, contents) = read_exact_tlv(data)?;
     if tag != 0xA1 {
         return Err(CredSspError::Asn1Decode(format!(
@@ -656,8 +700,10 @@ pub(crate) fn decode_spnego_final(
             "expected NegTokenResp SEQUENCE (0x30), got tag 0x{seq_tag:02x}"
         )));
     }
-    let mut state = None;
-    let mut mic = None;
+    let mut neg_state = None;
+    let mut supported_mech = None;
+    let mut response_token = None;
+    let mut mech_list_mic = None;
     let mut seen = [false; 256];
     for field in tlvs(fields) {
         let (field_tag, value) = field?;
@@ -682,13 +728,37 @@ pub(crate) fn decode_spnego_final(
                         "NegTokenResp: negState must be ENUMERATED (0x0a), got 0x{enum_tag:02x}"
                     )));
                 }
-                state = Some(byte);
+                neg_state = Some(byte);
             }
-            0xA3 => mic = Some(decode_octet_string(value)?.to_vec()),
+            0xA1 => {
+                let (oid_tag, _) = read_exact_tlv(value)?;
+                if oid_tag != TAG_OID {
+                    return Err(CredSspError::Asn1Decode(format!(
+                        "NegTokenResp: supportedMech must be OID (0x06), got 0x{oid_tag:02x}"
+                    )));
+                }
+                supported_mech = Some(value.to_vec());
+            }
+            0xA2 => response_token = Some(decode_octet_string(value)?.to_vec()),
+            0xA3 => mech_list_mic = Some(decode_octet_string(value)?.to_vec()),
             _ => {}
         }
     }
-    Ok((state, mic))
+    Ok(SpnegoResp {
+        neg_state,
+        supported_mech,
+        response_token,
+        mech_list_mic,
+    })
+}
+
+/// Decode the server's final SPNEGO `NegTokenResp` into its `negState` and
+/// `mechListMIC` (`[0] ENUMERATED`, `[3] OCTET STRING`).
+pub(crate) fn decode_spnego_final(
+    data: &[u8],
+) -> Result<(Option<u8>, Option<Vec<u8>>), CredSspError> {
+    let resp = decode_spnego_resp(data)?;
+    Ok((resp.neg_state, resp.mech_list_mic))
 }
 
 /// Extract `SubjectPublicKey` from a DER-encoded X.509 certificate.

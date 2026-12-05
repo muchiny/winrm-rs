@@ -237,7 +237,7 @@ enum DedicatedAuthMode {
     /// `AuthMethod::Negotiate`.
     KerberosOnly {
         #[cfg(feature = "kerberos")]
-        initial: Option<crate::auth::kerberos::KerberosInitial>,
+        initial: Option<Box<crate::auth::kerberos::KerberosInitial>>,
     },
 }
 
@@ -1003,7 +1003,7 @@ impl HttpTransport {
                     let (session, closing) = self
                         .auth
                         .kerberos(url)?
-                        .establish_with_initial(http, cert, url, initial)
+                        .establish_with_initial(http, cert, url, initial.map(|b| *b))
                         .await?;
                     Ok((Sealer::Kerberos(session), closing))
                 }
@@ -1080,7 +1080,7 @@ impl HttpTransport {
                         ConnKind::KerberosOverTls,
                         remaining,
                         DedicatedAuthMode::KerberosOnly {
-                            initial: Some(initial),
+                            initial: Some(Box::new(initial)),
                         },
                     )
                     .await?;

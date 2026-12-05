@@ -189,6 +189,9 @@ impl ClixmlDecoder {
         let out = self.drain_from(&mut start, eof);
         let consumed = start.min(self.pending.len());
         self.pending.drain(..consumed);
+        if self.pending.is_empty() && self.pending.capacity() > 64 * 1024 {
+            self.pending.shrink_to(0);
+        }
         out
     }
 

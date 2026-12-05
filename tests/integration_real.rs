@@ -66,8 +66,8 @@
 use std::time::{Duration, Instant};
 use winrm_rs::{
     AuthMethod, CancellationToken, EncryptionMode, RemotePathPolicy, RequestKind, SecretString,
-    TransferError, TransferOptions, TransferProgress, WinrmClient, WinrmConfig, WinrmCredentials,
-    WinrmError,
+    StreamEvent, TransferError, TransferOptions, TransferProgress, WinrmClient, WinrmConfig,
+    WinrmCredentials, WinrmError,
 };
 
 fn test_client() -> Option<(WinrmClient, String)> {
@@ -6888,4 +6888,132 @@ async fn winrs_codepage_65001_utf8_without_output_encoding_override() {
         ps_out.contains("TXT=caf\u{00e9}-\u{20ac}"),
         "expected UTF-8 round-trip without override, got: {ps_out:?}"
     );
+}
+
+// === Lot 2: CommandStream & Shell parity ===
+
+#[tokio::test]
+#[ignore = "needs the Windows bench: see the head of this file"]
+async fn shell_stream_and_parity_live() {
+    let (client, host) = test_client().expect("set WINRM_TEST_HOST and WINRM_TEST_PASS");
+    let shell = client.open_shell(&host).await.expect("open shell");
+
+    // 1. Stream incremental stdout from cmd.exe.
+    let mut cmd_stream = shell
+        .stream_command(
+            "cmd",
+            &[
+                "/c",
+                "echo first && ping -n 2 127.0.0.1 >nul && echo second",
+            ],
+        )
+        .await
+        .expect("stream_command");
+    let mut cmd_out = String::new();
+    let mut cmd_exit = None;
+    while let Some(ev) = cmd_stream.next().await.expect("cmd stream next") {
+        match ev {
+            StreamEvent::Stdout(t) => cmd_out.push_str(&t),
+            StreamEvent::Exited(code) => cmd_exit = code,
+            _ => {}
+        }
+    }
+    assert_eq!(cmd_stream.next().await.unwrap(), None);
+    assert_eq!(cmd_exit, Some(0));
+    assert!(
+        cmd_out.contains("first") && cmd_out.contains("second"),
+        "{cmd_out:?}"
+    );
+
+    // 2. Stream PowerShell (> 15 KiB Unicode + Write-Error CLIXML + non-zero exit).
+    let padding = "# ".to_string() + &"s".repeat(16_000);
+    let ps_script = format!(
+        "{padding}\r\n\
+         Write-Output 'STREAM:caf\u{00e9}-\u{20ac}-\u{65e5}\u{672c}\u{8a9e}'\r\n\
+         Write-Error 'stream-clixml-err'\r\n\
+         exit 9"
+    );
+    let mut ps_stream = shell
+        .stream_powershell(&ps_script)
+        .await
+        .expect("stream_powershell");
+    let mut ps_out = String::new();
+    let mut ps_err = String::new();
+    let mut ps_exit = None;
+    while let Some(ev) = ps_stream.next().await.expect("ps stream next") {
+        match ev {
+            StreamEvent::Stdout(t) => ps_out.push_str(&t),
+            StreamEvent::Stderr(t) => ps_err.push_str(&t),
+            StreamEvent::Exited(code) => ps_exit = code,
+            _ => {}
+        }
+    }
+    assert_eq!(ps_exit, Some(9));
+    assert!(
+        ps_out.contains("STREAM:caf\u{00e9}-\u{20ac}-\u{65e5}\u{672c}\u{8a9e}"),
+        "{ps_out:?}"
+    );
+    assert!(ps_err.contains("stream-clixml-err"), "{ps_err:?}");
+    assert!(
+        !ps_err.contains("#< CLIXML"),
+        "raw CLIXML leaked: {ps_err:?}"
+    );
+
+    // 3. CommandStream::with_timeout terminates a sleeping command cleanly.
+    let mut timed = shell
+        .stream_powershell("Start-Sleep -Seconds 60")
+        .await
+        .expect("start sleep stream")
+        .with_timeout(Duration::from_secs(2));
+    let timeout_err = loop {
+        match timed.next().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("expected Timeout(2), stream ended cleanly"),
+            Err(err) => break err,
+        }
+    };
+    assert!(
+        matches!(timeout_err, WinrmError::Timeout(2)),
+        "expected Timeout(2), got {timeout_err:?}"
+    );
+
+    // 4. Shell::run_command_with_timeout & Shell::run_powershell_with_timeout.
+    let quick = shell
+        .run_command_with_timeout("cmd", &["/c", "echo parity-ok"], Duration::from_secs(15))
+        .await
+        .expect("shell run_command_with_timeout");
+    assert_eq!(quick.exit_code, 0);
+    assert!(String::from_utf8_lossy(&quick.stdout).contains("parity-ok"));
+
+    let ps_to = shell
+        .run_powershell_with_timeout("Start-Sleep -Seconds 60", Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(ps_to, WinrmError::Timeout(2)), "got {ps_to:?}");
+
+    // 5. Shell::run_command_with_cancel terminates and leaves the shell reusable.
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        trigger.cancel();
+    });
+    let cancelled = shell
+        .run_command_with_cancel("ping", &["-n", "30", "127.0.0.1"], cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cancelled, WinrmError::Cancelled),
+        "got {cancelled:?}"
+    );
+
+    // Verify shell is still completely healthy after timeout + cancel.
+    let after = shell
+        .run_powershell_with_timeout("Write-Output 'alive'", Duration::from_secs(15))
+        .await
+        .expect("shell still usable after timeout and cancel");
+    assert_eq!(after.exit_code, 0);
+    assert!(String::from_utf8_lossy(&after.stdout).contains("alive"));
+
+    shell.close().await.expect("close shell");
 }

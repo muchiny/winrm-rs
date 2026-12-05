@@ -158,14 +158,15 @@ pub(crate) fn parse_challenge(data: &[u8]) -> Result<ChallengeMessage, NtlmError
 /// Refuses a Type 2 that negotiates too little (MS-NLMP 2.2.2.5).
 ///
 /// The client always authenticates with NTLMv2 and extended session security,
-/// in Unicode, with 128-bit keys, so a server that did not grant those is
-/// weaker than the client will accept. When `sealing` is set the exchange also
-/// carries signed and sealed traffic, so signing, sealing and key exchange are
-/// required, and so are the NetBIOS computer and domain names in the target
-/// info. An anonymous or datagram context is refused in every case. The first
-/// failed check is returned.
+/// in Unicode, with 128-bit keys and an exchanged random session key
+/// (`NEGOTIATE_KEY_EXCH`), so a server that did not grant those is weaker than
+/// the client will accept. When `sealing` is set the exchange also carries
+/// signed and sealed traffic, so signing and sealing are required, and so are
+/// the NetBIOS computer and domain names in the target info. An anonymous or
+/// datagram context is refused in every case. The first failed check is
+/// returned.
 pub(crate) fn check_challenge(ch: &ChallengeMessage, sealing: bool) -> Result<(), NtlmError> {
-    const ALWAYS: [(u32, &str); 4] = [
+    const ALWAYS: [(u32, &str); 5] = [
         (NEGOTIATE_UNICODE, "NEGOTIATE_UNICODE"),
         (NEGOTIATE_NTLM, "NEGOTIATE_NTLM"),
         (
@@ -173,11 +174,11 @@ pub(crate) fn check_challenge(ch: &ChallengeMessage, sealing: bool) -> Result<()
             "NEGOTIATE_EXTENDED_SESSIONSECURITY",
         ),
         (NEGOTIATE_128, "NEGOTIATE_128"),
+        (NEGOTIATE_KEY_EXCH, "NEGOTIATE_KEY_EXCH"),
     ];
-    const SEALING: [(u32, &str); 3] = [
+    const SEALING: [(u32, &str); 2] = [
         (NEGOTIATE_SIGN, "NEGOTIATE_SIGN"),
         (NEGOTIATE_SEAL, "NEGOTIATE_SEAL"),
-        (NEGOTIATE_KEY_EXCH, "NEGOTIATE_KEY_EXCH"),
     ];
     const REFUSED: [(u32, &str); 2] = [
         (NEGOTIATE_ANONYMOUS, "NEGOTIATE_ANONYMOUS"),
@@ -373,9 +374,9 @@ pub(crate) fn create_authenticate_message_internal(
         password,
         domain,
         display_domain: None,
-        // The flags the server negotiated (from the Type 2), with VERSION.
-        // The builder adds KEY_EXCH, which sealing needs.
-        flags: (challenge.negotiate_flags & !TYPE3_NEVER_ECHO) | NEGOTIATE_VERSION,
+        // Echo only allow-listed flags the server negotiated, plus VERSION.
+        // The builder adds KEY_EXCH unconditionally.
+        flags: (challenge.negotiate_flags & TYPE3_ALLOWED_FLAGS) | NEGOTIATE_VERSION,
         channel_bindings,
         mic_input,
         target_name,
@@ -769,8 +770,9 @@ pub(crate) fn create_authenticate_message_credssp(
         // Match `domain`: empty for local accounts, actual domain for AD
         // domain accounts (matching `NTOWFv2` and `TSCredentials`).
         display_domain: None,
-        // The builder adds KEY_EXCH.
-        flags: (challenge.negotiate_flags & !TYPE3_NEVER_ECHO)
+        // Echo only allow-listed flags plus the flags CredSSP requires; the
+        // builder adds KEY_EXCH unconditionally.
+        flags: (challenge.negotiate_flags & TYPE3_ALLOWED_FLAGS)
             | NEGOTIATE_SEAL
             | NEGOTIATE_SIGN
             | NEGOTIATE_VERSION,

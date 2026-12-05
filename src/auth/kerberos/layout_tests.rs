@@ -102,6 +102,25 @@ fn windows_layout_without_trailer_wants_a_whole_wrap_token_header() {
             "{name}: {err:?}"
         );
     }
+
+    // SSPI branch also enforces FLAG_SEALED and !FLAG_SENT_BY_ACCEPTOR.
+    let mut unsealed = exact.clone();
+    unsealed[2] &= !FLAG_SEALED;
+    let mut from_acceptor = exact.clone();
+    from_acceptor[2] |= FLAG_SENT_BY_ACCEPTOR;
+    for (name, header) in [
+        ("unsealed sspi header", &unsealed),
+        ("acceptor sspi header", &from_acceptor),
+    ] {
+        let err = windows_layout(header, b"x", &[], &[]).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                WinrmError::Authentication(m) if m.contains("RFC 4121 sealed wrap tokens")
+            ),
+            "{name}: {err:?}"
+        );
+    }
 }
 
 #[test]

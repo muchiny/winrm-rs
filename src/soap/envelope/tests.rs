@@ -724,8 +724,9 @@ fn send_psrp_request_contains_required_elements() {
 // the Create alone and Disconnect answers exactly that fault; keep it on
 // the Create and strip it from the follow-ups and every follow-up is
 // refused with 0x8033810F "does not contain a valid SessionID element".
-// So the element goes on every request of a session, and it is injected
-// at the transport chokepoint rather than threaded through 19 builders.
+// So the element goes on every request of a session: `SoapEndpoint::with_session`
+// stamps it inline into `<s:Header>` at construction, and `with_session_id`
+// remains as the fallback for raw envelopes built without a session id.
 
 #[test]
 fn with_session_id_inserts_element_before_header_end_once() {
@@ -779,7 +780,7 @@ fn every_envelope_declares_the_wsmv_prefix() {
 
 /// One row per request builder: its name, an envelope it built, and the
 /// kind the gate must see.
-fn kind_table() -> Vec<(&'static str, String, RequestKind)> {
+fn kind_table() -> Vec<(&'static str, SoapRequest, RequestKind)> {
     use RequestKind as K;
     let (ep, ps, cmd) = ("http://h:5985/wsman", RESOURCE_URI_PSRP, RESOURCE_URI_CMD);
     let cfg = crate::config::WinrmConfig::default();
@@ -893,8 +894,36 @@ fn kind_table() -> Vec<(&'static str, String, RequestKind)> {
 fn every_request_builder_has_a_known_kind() {
     for (name, envelope, kind) in kind_table() {
         let action = request_action(&envelope).unwrap_or_else(|| panic!("{name}: no wsa:Action"));
+        assert_eq!(
+            envelope.action(),
+            action,
+            "{name}: SoapRequest.action drifted from header"
+        );
+        assert_eq!(
+            envelope.message_id(),
+            crate::soap::parser::message_id(&envelope).as_deref(),
+            "{name}: SoapRequest.message_id drifted from header"
+        );
         assert_eq!(RequestKind::from_action(action), kind, "{name}: {action}");
     }
+}
+
+#[test]
+fn soap_endpoint_with_session_stamps_session_id_inline() {
+    let sid = "uuid:9A85B009-AB3A-47D9-A357-EFCA4F6174B5";
+    let target = SoapEndpoint::with_session("http://h:5985/wsman", sid);
+    let req = create_shell_request(target, &crate::config::WinrmConfig::default());
+    assert!(req.has_session_id());
+    let needle = format!(r#"<wsmv:SessionId s:mustUnderstand="false">{sid}</wsmv:SessionId>"#);
+    assert_eq!(req.body().matches(&needle).count(), 1, "{}", req.body());
+    assert!(
+        req.body().find(&needle).unwrap() < req.body().find("</s:Header>").unwrap(),
+        "SessionId must sit inside <s:Header>"
+    );
+    // Calling ensure_session_id again is a no-op (does not duplicate SessionId).
+    let ensured = req.ensure_session_id("uuid:OTHER");
+    assert_eq!(ensured.body().matches("<wsmv:SessionId").count(), 1);
+    assert!(ensured.body().contains(sid));
 }
 
 /// A new builder must get a row above, or a deny-list hook would see `Other`.
@@ -905,10 +934,21 @@ fn every_request_builder_is_in_the_kind_table() {
         "is_valid_xml_1_0_char",
         "validate_xml_1_0_text",
         "xml_escape",
+        "with_session",
+        "from",
+        "built",
+        "action",
+        "message_id",
+        "body",
+        "into_body",
+        "ensure_session_id",
+        "has_session_id",
+        "known_action",
+        "deref",
+        "fmt",
         "with_session_id",
         "request_action",
         "build_header_for",
-        "build_header_with_options",
         "signal_request",
         "wmi_resource_uri",
     ];
@@ -1019,10 +1059,7 @@ fn every_envelope_is_valid_soap_1_2_with_options_inside_header() {
     let session_id = "uuid:11111111-2222-3333-4444-555555555555";
     for (name, raw_envelope, _) in kind_table() {
         let with_sid = with_session_id(&raw_envelope, session_id);
-        for (variant, xml) in [
-            ("raw", raw_envelope.as_str()),
-            ("session", with_sid.as_str()),
-        ] {
+        for (variant, xml) in [("raw", raw_envelope.body()), ("session", with_sid.as_str())] {
             let mut reader = Reader::from_str(xml);
             let mut stack: Vec<String> = Vec::new();
             let mut roots: Vec<String> = Vec::new();

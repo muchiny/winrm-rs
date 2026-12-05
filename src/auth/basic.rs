@@ -3,7 +3,6 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
-use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
 use crate::auth::AuthTransport;
@@ -12,10 +11,11 @@ use crate::error::WinrmError;
 /// Basic authentication transport.
 ///
 /// Sends credentials as a base64-encoded `Authorization: Basic` header on
-/// every request. Only safe over HTTPS. The encoded credentials are kept
-/// in a [`SecretString`] so the buffer is zeroized on drop.
+/// every request. Only safe over HTTPS. The pre-formatted `Basic <b64>` header
+/// value is kept in a [`Zeroizing`] buffer so it is wiped on drop and never
+/// re-allocated per request.
 pub(crate) struct BasicAuth {
-    pub(crate) credentials_b64: SecretString,
+    pub(crate) auth_header: Zeroizing<String>,
     /// Largest response body read (see `transport::max_response_bytes`).
     pub(crate) max_response_bytes: usize,
 }
@@ -23,15 +23,42 @@ pub(crate) struct BasicAuth {
 impl BasicAuth {
     /// Create a new `BasicAuth` from username and password, reading
     /// response bodies up to `max_response_bytes`.
-    pub(crate) fn new(username: &str, password: &str, max_response_bytes: usize) -> Self {
-        // Build "user:pass" inside a Zeroizing buffer so the cleartext
-        // never lingers after we've base64-encoded it.
-        let raw = Zeroizing::new(format!("{username}:{password}"));
-        let encoded = B64.encode(raw.as_bytes());
-        Self {
-            credentials_b64: SecretString::from(encoded),
-            max_response_bytes,
+    ///
+    /// Rejects a `:` in `username` per RFC 7617 §2 (the colon separates
+    /// user-id from password in Basic auth).
+    pub(crate) fn new(
+        username: &str,
+        password: &str,
+        max_response_bytes: usize,
+    ) -> Result<Self, WinrmError> {
+        const PREFIX: &str = "Basic ";
+        if username.contains(':') {
+            return Err(WinrmError::Config(
+                "Basic auth username must not contain ':' (RFC 7617 section 2)".into(),
+            ));
         }
+        // Build "user:pass" and "Basic <base64>" directly inside Zeroizing
+        // buffers sized to their exact final lengths so no unwiped copy or
+        // reallocation residue lingers in memory.
+        let raw_len = username
+            .len()
+            .saturating_add(1)
+            .saturating_add(password.len());
+        let mut raw = Zeroizing::new(String::with_capacity(raw_len));
+        raw.push_str(username);
+        raw.push(':');
+        raw.push_str(password);
+        let b64_len = base64::encoded_len(raw.len(), true).ok_or_else(|| {
+            WinrmError::Config("Basic auth credentials exceed maximum length".into())
+        })?;
+        let mut auth_header =
+            Zeroizing::new(String::with_capacity(PREFIX.len().saturating_add(b64_len)));
+        auth_header.push_str(PREFIX);
+        B64.encode_string(raw.as_bytes(), &mut auth_header);
+        Ok(Self {
+            auth_header,
+            max_response_bytes,
+        })
     }
 }
 
@@ -47,10 +74,7 @@ impl AuthTransport for BasicAuth {
             .header(CONTENT_TYPE, "application/soap+xml;charset=UTF-8")
             .header(
                 AUTHORIZATION,
-                crate::auth::authorization_value(&format!(
-                    "Basic {}",
-                    self.credentials_b64.expose_secret()
-                ))?,
+                crate::auth::authorization_value(&self.auth_header)?,
             )
             .body(body)
             .send()
@@ -78,11 +102,23 @@ mod tests {
 
     #[test]
     fn new_encodes_credentials_base64() {
-        let auth = BasicAuth::new("admin", "p@ss", 1 << 20);
+        let auth = BasicAuth::new("admin", "p@ss:word", 1 << 20).unwrap();
+        let b64 = auth.auth_header.strip_prefix("Basic ").unwrap();
         let decoded = base64::engine::general_purpose::STANDARD
-            .decode(auth.credentials_b64.expose_secret())
+            .decode(b64)
             .unwrap();
-        assert_eq!(decoded, b"admin:p@ss");
+        assert_eq!(decoded, b"admin:p@ss:word");
+    }
+
+    #[test]
+    fn new_rejects_colon_in_username() {
+        let err = BasicAuth::new("adm:in", "pass", 1 << 20)
+            .err()
+            .expect("colon in username must be rejected");
+        assert!(
+            matches!(&err, WinrmError::Config(m) if m.contains("RFC 7617")),
+            "expected Config error, got: {err:?}"
+        );
     }
 
     #[tokio::test]
@@ -95,7 +131,7 @@ mod tests {
             .await;
 
         let http = crate::transport::test_http_client();
-        let auth = BasicAuth::new("admin", "pass", 1 << 20);
+        let auth = BasicAuth::new("admin", "pass", 1 << 20).unwrap();
         let result = auth
             .send_authenticated(&http, &server.uri(), "<soap/>".into())
             .await;
@@ -111,7 +147,7 @@ mod tests {
             .await;
 
         let http = crate::transport::test_http_client();
-        let auth = BasicAuth::new("user", "wrong", 1 << 20);
+        let auth = BasicAuth::new("user", "wrong", 1 << 20).unwrap();
         let err = auth
             .send_authenticated(&http, &server.uri(), "<soap/>".into())
             .await
@@ -131,7 +167,7 @@ mod tests {
             .await;
 
         let http = crate::transport::test_http_client();
-        let auth = BasicAuth::new("user", "wrong", 1 << 20);
+        let auth = BasicAuth::new("user", "wrong", 1 << 20).unwrap();
         let err = auth
             .send_authenticated(&http, &server.uri(), "<soap/>".into())
             .await
@@ -154,7 +190,7 @@ mod tests {
             .await;
 
         let http = crate::transport::test_http_client();
-        let auth = BasicAuth::new("user", "pass", 1 << 20);
+        let auth = BasicAuth::new("user", "pass", 1 << 20).unwrap();
         let err = auth
             .send_authenticated(&http, &server.uri(), "<soap/>".into())
             .await
@@ -174,7 +210,7 @@ mod tests {
             .await;
 
         let http = crate::transport::test_http_client();
-        let auth = BasicAuth::new("user", "pass", 1 << 20);
+        let auth = BasicAuth::new("user", "pass", 1 << 20).unwrap();
         let err = auth
             .send_authenticated(&http, &server.uri(), "<soap/>".into())
             .await
@@ -194,6 +230,7 @@ mod tests {
             .await;
         let http = crate::transport::test_http_client();
         let err = BasicAuth::new("user", "pass", 64)
+            .unwrap()
             .send_authenticated(&http, &server.uri(), "<soap/>".into())
             .await
             .unwrap_err();
@@ -211,6 +248,7 @@ mod tests {
             .await;
         let http = crate::transport::test_http_client();
         let err = BasicAuth::new("user", "pass", 1 << 20)
+            .unwrap()
             .send_authenticated(&http, &server.uri(), "<soap/>".into())
             .await
             .unwrap_err();

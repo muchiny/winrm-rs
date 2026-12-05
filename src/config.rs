@@ -691,8 +691,10 @@ pub enum TlsProvider {
 #[non_exhaustive]
 pub enum AuthMethod {
     /// HTTP Basic authentication. Credentials are sent as a base64-encoded
-    /// `Authorization` header on every request. Only safe over HTTPS. Over
-    /// plain HTTP, building the client fails unless [`EncryptionMode::Never`]
+    /// `Authorization` header on every request. Only safe over HTTPS. A `:` in
+    /// `username` is refused at build time with
+    /// [`WinrmError::Config`](crate::WinrmError::Config) (RFC 7617 section 2).
+    /// Over plain HTTP, building the client fails unless [`EncryptionMode::Never`]
     /// says plaintext is accepted. That includes a loopback endpoint reached
     /// through an SSH or port-forward tunnel, which the client cannot see.
     ///

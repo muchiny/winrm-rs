@@ -210,3 +210,86 @@ async fn credssp_outer_client_hello_extensions_unchanged() {
         "the empty SessionTicket extension is still sent"
     );
 }
+
+#[test]
+fn inner_tls_sets_no_compression_and_no_renegotiation() {
+    use openssl::ssl::SslOptions;
+    let builder = inner_openssl_connector_builder().unwrap();
+    let opts = builder.options();
+    let no_compression = SslOptions::from_name("NO_COMPRESSION");
+    let no_renegotiation = SslOptions::from_name("NO_RENEGOTIATION");
+    assert!(
+        no_compression.is_some() || no_renegotiation.is_some(),
+        "expected at least one of NO_COMPRESSION / NO_RENEGOTIATION on this SSL backend"
+    );
+    if let Some(flag) = no_compression {
+        assert!(opts.contains(flag), "NO_COMPRESSION missing: {opts:?}");
+    }
+    if let Some(flag) = no_renegotiation {
+        assert!(opts.contains(flag), "NO_RENEGOTIATION missing: {opts:?}");
+    }
+}
+
+fn handshaken_inner_pair() -> (OpenSslMemTls, OpenSslMemTls) {
+    let tls = no_verify();
+    let mut client = build_inner_openssl_tls(&tls.inner).unwrap();
+    let mut server = crate::auth::credssp::test_server::inner_acceptor().unwrap();
+
+    for _ in 0..10 {
+        let c_done = client.handshake_step().unwrap();
+        let to_s = client.drain_outgoing();
+        if !to_s.is_empty() {
+            server.feed_incoming(&to_s);
+        }
+        let s_done = server.handshake_step().unwrap();
+        let to_c = server.drain_outgoing();
+        if !to_c.is_empty() {
+            client.feed_incoming(&to_c);
+        }
+        if c_done && s_done {
+            break;
+        }
+    }
+    (client, server)
+}
+
+#[test]
+fn inner_tls_read_plaintext_enforces_cap() {
+    // Exact boundary within one read chunk succeeds (`>` not `>=`).
+    let (mut client, mut server) = handshaken_inner_pair();
+    server.write_plaintext(&[b'A'; 32]).unwrap();
+    client.feed_incoming(&server.drain_outgoing());
+    assert_eq!(client.read_plaintext_capped(32).unwrap(), vec![b'A'; 32]);
+
+    // Single-chunk overflow fails.
+    server.write_plaintext(&[b'B'; 64]).unwrap();
+    client.feed_incoming(&server.drain_outgoing());
+    let err = client.read_plaintext_capped(32).unwrap_err();
+    assert!(
+        matches!(&err, WinrmError::Protocol(m) if m.contains("exceeds 32 bytes")),
+        "expected Protocol cap error, got {err:?}"
+    );
+}
+
+#[test]
+fn inner_tls_read_plaintext_enforces_cumulative_cap_across_chunks() {
+    // Exact boundary spanning more than one 4096-byte read chunk succeeds.
+    let (mut client, mut server) = handshaken_inner_pair();
+    server.write_plaintext(&[b'C'; 5000]).unwrap();
+    client.feed_incoming(&server.drain_outgoing());
+    assert_eq!(
+        client.read_plaintext_capped(5000).unwrap(),
+        vec![b'C'; 5000]
+    );
+
+    // Cumulative overflow: chunk 1 (4096 bytes) is under the 4500-byte cap,
+    // chunk 2 (904 bytes) pushes the running total to 5000 > 4500.
+    let (mut client, mut server) = handshaken_inner_pair();
+    server.write_plaintext(&[b'D'; 5000]).unwrap();
+    client.feed_incoming(&server.drain_outgoing());
+    let err = client.read_plaintext_capped(4500).unwrap_err();
+    assert!(
+        matches!(&err, WinrmError::Protocol(m) if m.contains("exceeds 4500 bytes")),
+        "expected cumulative Protocol cap error, got {err:?}"
+    );
+}

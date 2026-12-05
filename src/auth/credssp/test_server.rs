@@ -303,7 +303,7 @@ const DROPPED: &[u8] =
     b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: CredSSP\r\nContent-Length: 0\r\n\r\n";
 
 /// The inner TLS 1.2 acceptor, on `RSA_CERT_PEM`, in memory mode.
-fn inner_acceptor() -> Result<OpenSslMemTls, String> {
+pub(super) fn inner_acceptor() -> Result<OpenSslMemTls, String> {
     use openssl::pkey::PKey;
     use openssl::ssl::{Ssl, SslAcceptor, SslMethod, SslVersion};
     // OpenSSL's owned certificate.

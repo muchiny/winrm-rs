@@ -14,7 +14,7 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use winrm_rs::__fuzz::{
-    ChallengeMessage, TYPE3_NEVER_ECHO, create_authenticate_message,
+    ChallengeMessage, TYPE3_ALLOWED_FLAGS, create_authenticate_message,
     create_authenticate_message_http, create_negotiate_message,
 };
 
@@ -53,13 +53,13 @@ fn check_type3(msg: &[u8]) {
         "bad message type"
     );
 
-    // The flags are a server-controlled input; the datagram, LM-key,
-    // anonymous, OEM-name and identify bits are never repeated.
+    // The flags are a server-controlled input; only the explicit allow-list
+    // bits may appear in the Type 3 header.
     let type3_flags = u32::from_le_bytes(msg[60..64].try_into().unwrap());
     assert_eq!(
-        type3_flags & TYPE3_NEVER_ECHO,
+        type3_flags & !TYPE3_ALLOWED_FLAGS,
         0,
-        "Type 3 echoes a server-only flag: {type3_flags:#010x}"
+        "Type 3 echoes a disallowed flag: {type3_flags:#010x}"
     );
 
     for (at, name) in SECURITY_BUFFERS {

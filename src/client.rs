@@ -148,7 +148,8 @@ impl WinrmClient {
     ///
     /// [`WinrmError::Config`] for a configuration refused before anything
     /// is sent: an option the HTTP client does not take (a `user_agent`
-    /// with a line break); Basic over plain HTTP without `EncryptionMode::Never`; Basic
+    /// with a line break); Basic with a `:` in `username` (RFC 7617 section 2);
+    /// Basic over plain HTTP without `EncryptionMode::Never`; Basic
     /// over HTTPS with `accept_invalid_certs`; `EncryptionMode::Always` with
     /// a method that does not seal; Certificate or CredSSP without
     /// `use_tls`; CredSSP with `accept_invalid_certs` or with a proxy it
@@ -195,13 +196,18 @@ impl WinrmClient {
         WinrmClientBuilder::new(config)
     }
 
+    /// The client's `wsmv:SessionId` stamped into every outgoing SOAP header.
+    pub(crate) fn session_id(&self) -> &str {
+        self.transport.session_id()
+    }
+
     /// Send an authenticated SOAP request (public within crate, used by Shell).
     pub(crate) async fn send_soap_raw(
         &self,
         host: &str,
-        body: String,
+        request: soap::SoapRequest,
     ) -> Result<String, WinrmError> {
-        self.transport.send_soap_raw(host, body).await
+        self.transport.send_soap_raw(host, request).await
     }
 
     /// Send a clean-up request (Signal, Delete): it does not wait behind data
@@ -209,9 +215,9 @@ impl WinrmClient {
     pub(crate) async fn send_soap_cleanup(
         &self,
         host: &str,
-        body: String,
+        request: soap::SoapRequest,
     ) -> Result<String, WinrmError> {
-        self.transport.send_soap_cleanup(host, body).await
+        self.transport.send_soap_cleanup(host, request).await
     }
 
     // --- Shell lifecycle ---
@@ -235,7 +241,11 @@ impl WinrmClient {
     pub async fn create_shell(&self, host: &str) -> Result<String, WinrmError> {
         let config = self.transport.config();
         validate_shell_config(config)?;
-        let envelope = soap::create_shell_request(&self.transport.endpoint(host), config);
+        let endpoint = self.transport.endpoint(host);
+        let envelope = soap::create_shell_request(
+            soap::SoapEndpoint::with_session(&endpoint, self.transport.session_id()),
+            config,
+        );
         let response = self.transport.send_soap_with_retry(host, envelope).await?;
         soap::parse_shell_id(&response).map_err(WinrmError::Soap)
     }
@@ -271,8 +281,9 @@ impl WinrmClient {
         // The PSRP provider expects the client to propose a ShellId in the
         // Create body (as an attribute on `<rsp:Shell ShellId="…">`).
         let proposed_id = uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase();
+        let endpoint = self.transport.endpoint(host);
         let envelope = soap::create_psrp_shell_request(
-            &self.transport.endpoint(host),
+            soap::SoapEndpoint::with_session(&endpoint, self.transport.session_id()),
             config,
             creation_xml_b64,
             resource_uri,
@@ -336,8 +347,9 @@ impl WinrmClient {
     ) -> Result<String, WinrmError> {
         validate_command_args(command, args)?;
         let config = self.transport.config();
+        let endpoint = self.transport.endpoint(host);
         let envelope = soap::execute_command_request_with_uri(
-            &self.transport.endpoint(host),
+            soap::SoapEndpoint::with_session(&endpoint, self.transport.session_id()),
             shell_id,
             command,
             args,
@@ -459,8 +471,9 @@ impl WinrmClient {
         resource_uri: &str,
     ) -> Result<String, WinrmError> {
         let config = self.transport.config();
+        let endpoint = self.transport.endpoint(host);
         let envelope = soap::receive_output_request_with_uri(
-            &self.transport.endpoint(host),
+            soap::SoapEndpoint::with_session(&endpoint, self.transport.session_id()),
             shell_id,
             command_id,
             config.operation_timeout_secs,
@@ -509,8 +522,9 @@ impl WinrmClient {
         resource_uri: &str,
     ) -> Result<(), WinrmError> {
         let config = self.transport.config();
+        let endpoint = self.transport.endpoint(host);
         let envelope = soap::signal_terminate_request_with_uri(
-            &self.transport.endpoint(host),
+            soap::SoapEndpoint::with_session(&endpoint, self.transport.session_id()),
             shell_id,
             command_id,
             resource_uri,
@@ -586,8 +600,9 @@ impl WinrmClient {
         resource_uri: &str,
     ) -> Result<(), WinrmError> {
         let config = self.transport.config();
+        let endpoint = self.transport.endpoint(host);
         let envelope = soap::send_input_request_with_uri(
-            &self.transport.endpoint(host),
+            soap::SoapEndpoint::with_session(&endpoint, self.transport.session_id()),
             shell_id,
             command_id,
             data,
@@ -1473,10 +1488,11 @@ impl WinrmClient {
         }
         let config = self.transport.config();
         let endpoint = self.transport.endpoint(host);
+        let target = soap::SoapEndpoint::with_session(&endpoint, self.transport.session_id());
 
         // Phase 1: Enumerate with WQL filter
         let envelope = soap::enumerate_wql_request(
-            &endpoint,
+            target,
             query,
             namespace,
             config.operation_timeout_secs,
@@ -1496,7 +1512,7 @@ impl WinrmClient {
         while let Some(ctx) = context {
             let polled_at = tokio::time::Instant::now();
             let pull_envelope = soap::pull_request_for(
-                &endpoint,
+                target,
                 &ctx,
                 namespace,
                 config.operation_timeout_secs,
@@ -1689,8 +1705,9 @@ impl WinrmClient {
         resource_uri: &str,
     ) -> Result<(), WinrmError> {
         let config = self.transport.config();
+        let endpoint = self.transport.endpoint(host);
         let envelope = soap::delete_shell_request_for(
-            &self.transport.endpoint(host),
+            soap::SoapEndpoint::with_session(&endpoint, self.transport.session_id()),
             shell_id,
             resource_uri,
             config.operation_timeout_secs,
@@ -1724,8 +1741,9 @@ impl WinrmClient {
     ) -> Result<Shell<'_>, WinrmError> {
         soap::validate_xml_1_0_text("resource_uri", resource_uri)?;
         let config = self.transport.config();
+        let endpoint = self.transport.endpoint(host);
         let envelope = soap::reconnect_shell_request_with_uri(
-            &self.transport.endpoint(host),
+            soap::SoapEndpoint::with_session(&endpoint, self.transport.session_id()),
             shell_id,
             config.operation_timeout_secs,
             config.max_envelope_size,

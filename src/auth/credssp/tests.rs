@@ -286,8 +286,7 @@ async fn credssp_live_connection_keeps_the_context() {
         },
     )
     .unwrap();
-    let (tls, dial) = t.credssp_tls_and_dial();
-    let tls = tls.unwrap();
+    let (tls, dial) = t.credssp_tls_and_dial().unwrap();
     let url = t.endpoint(&host);
     let endpoint = CredSspEndpoint::parse(&url).unwrap();
     let opts = CredSspConnOptions::from_config(&config);

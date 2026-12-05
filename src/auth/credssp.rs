@@ -117,12 +117,14 @@ pub(crate) struct CredSspAuth {
     pub(crate) dial: Arc<CredSspDial>,
 }
 
-impl AuthTransport for CredSspAuth {
-    async fn send_authenticated(
+impl CredSspAuth {
+    /// Send one authenticated CredSSP request over `dial`, reusing the
+    /// pre-built credentials, TLS contexts, and connection options on `self`.
+    pub(crate) async fn send_with_dial(
         &self,
-        _http: &reqwest::Client,
         url: &str,
-        body: String,
+        body: &str,
+        dial: &CredSspDial,
     ) -> Result<String, WinrmError> {
         // CredSSP needs ONE TCP+TLS connection for the entire flow because
         // the server's inner-TLS state is bound to the socket. We bypass
@@ -130,19 +132,19 @@ impl AuthTransport for CredSspAuth {
         // TlsStream. See `CredSspConnection`.
         let endpoint = CredSspEndpoint::parse(url)?;
         let mut conn =
-            CredSspConnection::connect(&endpoint, &self.tls, &self.dial, self.opts.clone()).await?;
+            CredSspConnection::connect(&endpoint, &self.tls, dial, self.opts.clone()).await?;
 
         // Pywinrm sends the SOAP body in every CredSSP round (which is what
         // Microsoft HTTPAPI on the WSMAN listener expects). The same body is
         // re-sent during the auth handshake AND on the final TSCredentials
         // delivery.
-        let round5 = handshake::authenticate(&mut conn, self, &endpoint, &body).await?;
+        let round5 = handshake::authenticate(&mut conn, self, &endpoint, body).await?;
 
         let HttpResponse {
             status,
             body: resp_body,
             ..
-        } = conn.post(Some(&round5), &body).await?;
+        } = conn.post(Some(&round5), body).await?;
         if status == 401 {
             return Err(WinrmError::AuthRejected(
                 "CredSSP: credentials rejected after delegation".into(),
@@ -158,6 +160,17 @@ impl AuthTransport for CredSspAuth {
             }));
         }
         Ok(String::from_utf8_lossy(&resp_body).into_owned())
+    }
+}
+
+impl AuthTransport for CredSspAuth {
+    async fn send_authenticated(
+        &self,
+        _http: &reqwest::Client,
+        url: &str,
+        body: String,
+    ) -> Result<String, WinrmError> {
+        self.send_with_dial(url, &body, &self.dial).await
     }
 }
 

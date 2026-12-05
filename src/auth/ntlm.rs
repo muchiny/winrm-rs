@@ -26,10 +26,6 @@ pub(crate) struct NtlmAuth {
     pub(crate) domain: String,
     /// Largest response body read (see `transport::max_response_bytes`).
     pub(crate) max_response_bytes: usize,
-    /// The proxy check of `crate::ProxySessionAuth`, run on the 401 that
-    /// carries the challenge, before the Type 3. `None` when it does not
-    /// apply (no forwarding proxy, HTTPS, or `Allow`).
-    pub(crate) proxy_gate: Option<crate::transport::proxy::ProxyGate>,
     /// The `Workstation` field the caller set (UTF-16LE, already reduced by
     /// `ntlm::sanitize_workstation`); `None` sends the detected name.
     pub(crate) workstation: Option<Vec<u8>>,
@@ -59,13 +55,16 @@ impl Type3Reply {
 }
 
 /// Connection state of one NTLM handshake: the HTTP client, its optional TLS
-/// certificate handle (HTTPS), and its optional [`ConnGate`](crate::transport::ConnGate)
-/// (dedicated connections), locked right before Type 3 is sent.
+/// certificate handle (HTTPS), its optional [`ConnGate`](crate::transport::ConnGate)
+/// (dedicated connections), locked right before Type 3 is sent, and its
+/// optional [`ProxyGate`](crate::transport::proxy::ProxyGate) checked on the
+/// Type 2 challenge before Type 3 is sent.
 #[derive(Clone, Copy)]
 struct HandshakeConn<'a> {
     http: &'a reqwest::Client,
     cert: Option<&'a crate::tls::CertHandle>,
     gate: Option<&'a crate::transport::ConnGate>,
+    proxy_gate: Option<&'a crate::transport::proxy::ProxyGate>,
 }
 
 /// The `MsvAvTargetName` SPN (`HTTP/<host>`) for `url`: the parsed host
@@ -173,13 +172,46 @@ impl NtlmAuth {
         http: &reqwest::Client,
         cert: Option<&crate::tls::CertHandle>,
         gate: Option<&crate::transport::ConnGate>,
+        proxy_gate: Option<&crate::transport::proxy::ProxyGate>,
         url: &str,
     ) -> Result<(SessionKey, bool), WinrmError> {
         let (reply, session_key, closing) = self
-            .do_handshake(HandshakeConn { http, cert, gate }, url, None)
+            .do_handshake(
+                HandshakeConn {
+                    http,
+                    cert,
+                    gate,
+                    proxy_gate,
+                },
+                url,
+                None,
+            )
             .await?;
         reply.into_result()?;
         Ok((session_key, closing))
+    }
+
+    /// Unsealed request over plain HTTP with an optional forwarding-proxy check.
+    pub(crate) async fn send_plain(
+        &self,
+        http: &reqwest::Client,
+        proxy_gate: Option<&crate::transport::proxy::ProxyGate>,
+        url: &str,
+        body: &str,
+    ) -> Result<String, WinrmError> {
+        let (reply, _session_key, _closing) = self
+            .do_handshake(
+                HandshakeConn {
+                    http,
+                    cert: None,
+                    gate: None,
+                    proxy_gate,
+                },
+                url,
+                Some(body),
+            )
+            .await?;
+        reply.into_result()
     }
 
     /// Unsealed request whose Type 3 carries `body`, with `cert` as the
@@ -196,7 +228,16 @@ impl NtlmAuth {
         body: &str,
     ) -> Result<(Type3Reply, bool), WinrmError> {
         let (reply, _session_key, closing) = self
-            .do_handshake(HandshakeConn { http, cert, gate }, url, Some(body))
+            .do_handshake(
+                HandshakeConn {
+                    http,
+                    cert,
+                    gate,
+                    proxy_gate: None,
+                },
+                url,
+                Some(body),
+            )
             .await?;
         Ok((reply, closing))
     }
@@ -221,8 +262,8 @@ impl NtlmAuth {
         body: Option<&str>,
     ) -> Result<(Type3Reply, SessionKey, bool), WinrmError> {
         let negotiated = self.negotiate(conn, url).await?;
-        // Sealed (no SOAP body in the Type 3), the exchange must also grant
-        // signing, sealing and key exchange.
+        // Key exchange is always required; when sealing (no SOAP body in the
+        // Type 3), the challenge must also grant signing and sealing.
         let (type3, session_key) = self.answer_challenge(url, &negotiated, body.is_none())?;
         // Lock the dedicated connection's gate before sending Type 3 so
         // reqwest/hyper can never silently open a second TCP+TLS connection
@@ -268,7 +309,7 @@ impl NtlmAuth {
         // A forwarding proxy announces here whether it keeps the server
         // connection to this client (RFC 4559 section 6). On a refusal no
         // Type 3 is sent, so that connection is never authenticated.
-        if let Some(gate) = &self.proxy_gate {
+        if let Some(gate) = conn.proxy_gate {
             gate.check_answer(resp.status(), resp.headers())?;
         }
 
@@ -337,8 +378,8 @@ impl NtlmAuth {
     }
 
     /// The Type 3 that answers the challenge of `negotiated`, and the
-    /// exported session key, in a box. With `sealing`, the challenge must
-    /// also grant signing, sealing and key exchange.
+    /// exported session key, in a box. Key exchange is always required; with
+    /// `sealing`, the challenge must also grant signing and sealing.
     ///
     /// Not `async`: the exported session key only exists unboxed here, and
     /// that copy is wiped before this returns, so the handshake awaits the
@@ -513,18 +554,7 @@ impl AuthTransport for NtlmAuth {
         url: &str,
         body: String,
     ) -> Result<String, WinrmError> {
-        let (reply, _session_key, _closing) = self
-            .do_handshake(
-                HandshakeConn {
-                    http,
-                    cert: None,
-                    gate: None,
-                },
-                url,
-                Some(&body),
-            )
-            .await?;
-        reply.into_result()
+        self.send_plain(http, None, url, &body).await
     }
 }
 

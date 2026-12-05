@@ -144,6 +144,13 @@ mod wire {
                     "the Kerberos library returned no separate wrap token header",
                 ));
             }
+            let flags = header.get(2).copied().unwrap_or_default();
+            if flags & FLAG_SEALED == 0 || flags & FLAG_SENT_BY_ACCEPTOR != 0 {
+                return Err(wrap_error(
+                    "the session key does not produce RFC 4121 sealed wrap tokens (AES enctypes \
+                     are required)",
+                ));
+            }
             return Ok((header.to_vec(), out_data));
         }
         let (token_header, confounder) = header

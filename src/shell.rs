@@ -5,13 +5,19 @@
 
 #![warn(clippy::arithmetic_side_effects)]
 
+mod stream;
+
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::pin;
 use std::sync::{Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use tracing::debug;
 
-use crate::client::{PollPacer, WinrmClient, empty_poll_on_timeout};
+pub use self::stream::{CommandStream, StreamEvent};
+use crate::client::{PollOutcome, WinrmClient, cancelled, deadline_stop, empty_poll_on_timeout};
 use crate::command::CommandOutput;
 use crate::error::WinrmError;
 use crate::soap::clixml::ClixmlDecoder;
@@ -49,12 +55,20 @@ impl ShellKind {
     }
 }
 
-/// How the polling loop of `Shell::run_command` ended.
-enum Polled {
-    /// The command finished.
-    Done(CommandOutput),
-    /// The output went past `max_output_bytes`, which is the value held.
-    OverCap(usize),
+/// Default deadline stop for [`Shell::run_command`] and
+/// [`Shell::run_command_with_cancel`]: resolves to
+/// `WinrmError::Timeout(deadline_secs)` once `deadline_secs` has elapsed, or
+/// pends forever if adding `deadline_secs` overflows `Instant`.
+fn shell_default_deadline(deadline_secs: u64) -> impl Future<Output = WinrmError> {
+    let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(deadline_secs));
+    async move {
+        match deadline {
+            Some(at) if tokio::time::Instant::now() >= at => {}
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+        WinrmError::Timeout(deadline_secs)
+    }
 }
 
 /// A reusable WinRM shell session.
@@ -154,13 +168,13 @@ impl<'a> Shell<'a> {
     /// `2 * operation_timeout_secs`, or [`WinrmError::OutputLimit`]); the shell
     /// stays open. The terminate request is best effort, bounded by
     /// `operation_timeout_secs` capped at 10 s, so the call can take that
-    /// much longer than the deadline. A command that must run longer belongs
-    /// in [`start_command`](Self::start_command) and
-    /// [`receive_next`](Self::receive_next).
-    /// A *cancelled* [`run_command_with_cancel`](Self::run_command_with_cancel)
-    /// sends no signal: its future is dropped. If polling itself fails
-    /// (network error, or a hook refusing Receive), no signal is sent either
-    /// and the command keeps running until the shell is closed.
+    /// much longer than the deadline. Use
+    /// [`run_command_with_timeout`](Self::run_command_with_timeout) for an
+    /// explicit deadline, or [`stream_command`](Self::stream_command) /
+    /// [`start_command`](Self::start_command) to stream output incrementally.
+    /// If polling itself fails (network error, or a hook refusing Receive), no
+    /// terminate signal is sent and the command keeps running until the shell
+    /// is closed.
     ///
     /// See [`WinrmClient::run_command`](crate::WinrmClient::run_command) (Arguments) for
     /// how `args` reach the host.
@@ -177,37 +191,71 @@ impl<'a> Shell<'a> {
         command: &str,
         args: &[&str],
     ) -> Result<CommandOutput, WinrmError> {
-        self.run_command_core(command, args, None).await
+        let deadline_secs = run_command_deadline_secs(self.client.config().operation_timeout_secs);
+        self.run_command_until(command, args, None, shell_default_deadline(deadline_secs))
+            .await
     }
 
-    /// Shared implementation for [`Self::run_command`] and stdin-streamed
-    /// [`Self::run_powershell`].
-    async fn run_command_core(
+    /// Execute a command in this shell with an explicit total time limit.
+    ///
+    /// Like [`run_command`](Self::run_command), but replaces the default
+    /// `2 * operation_timeout_secs` deadline with `timeout`. When `timeout`
+    /// passes after the command has started, a best-effort terminate signal
+    /// (bounded by `operation_timeout_secs`, at most 10 s) is sent and
+    /// [`WinrmError::Timeout`] is returned with `timeout` rounded up to whole
+    /// seconds (at least 1); the shell stays open. A `Duration::ZERO` timeout
+    /// returns immediately without sending anything.
+    ///
+    /// See [`WinrmClient::run_command`](crate::WinrmClient::run_command) (Arguments) for
+    /// how `args` reach the host.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`run_command`](Self::run_command), with
+    /// [`WinrmError::Timeout`] when `timeout` passes first.
+    pub async fn run_command_with_timeout(
+        &self,
+        command: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<CommandOutput, WinrmError> {
+        self.run_command_until(command, args, None, deadline_stop(timeout))
+            .await
+    }
+
+    /// Shared execution lifecycle for `Shell::run_command*` and
+    /// `Shell::run_powershell*`.
+    async fn run_command_until(
         &self,
         command: &str,
         args: &[&str],
         stdin_script: Option<&str>,
+        stop: impl Future<Output = WinrmError>,
     ) -> Result<CommandOutput, WinrmError> {
+        let mut stop = pin!(stop);
+        if let Poll::Ready(reason) =
+            std::future::poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx))).await
+        {
+            return Err(reason);
+        }
+
+        crate::client::validate_command_args(command, args)?;
+        if let Some(script) = stdin_script {
+            self.client.validate_stdin_powershell_codepage(script)?;
+        }
+
+        // Start the command while honouring `stop`; if `stop` fires after
+        // Execute was already polled, wait bounded for its CommandId so the
+        // started command can still be terminated on this reusable shell.
         let command_id = self
-            .client
-            .execute_command_with_uri(
-                &self.host,
-                &self.shell_id,
-                command,
-                args,
-                &self.resource_uri,
-            )
+            .execute_command_bounded(command, args, stop.as_mut())
             .await?;
-        debug!(command_id = ?command_id, "shell command started");
 
-        let deadline_secs = run_command_deadline_secs(self.client.config().operation_timeout_secs);
-        let timeout_duration = Duration::from_secs(deadline_secs);
-        let max_output = self.client.config().max_output_bytes;
-
-        let result = tokio::time::timeout(timeout_duration, async {
-            let early_polls = match stdin_script {
-                Some(script) => {
-                    self.client
+        let polled = {
+            let run = async {
+                let early_polls = match stdin_script {
+                    Some(script) => match self
+                        .client
                         .send_script_stdin(
                             &self.host,
                             &self.shell_id,
@@ -215,119 +263,120 @@ impl<'a> Shell<'a> {
                             &self.resource_uri,
                             script,
                         )
-                        .await?
-                }
-                None => Vec::new(),
+                        .await
+                    {
+                        Ok(polls) => polls,
+                        Err(e) => return Err(ShellRunError::Stdin(e)),
+                    },
+                    None => Vec::new(),
+                };
+                self.client
+                    .poll_command_output(
+                        &self.host,
+                        &self.shell_id,
+                        &command_id,
+                        &self.resource_uri,
+                        early_polls,
+                    )
+                    .await
+                    .map_err(ShellRunError::Receive)
             };
-            self.poll_command(&command_id, max_output, early_polls)
-                .await
-        })
-        .await;
+            tokio::select! {
+                biased;
+                result = run => Ok(result),
+                reason = &mut stop => Err(reason),
+            }
+        };
 
-        // The terminate runs outside the timed future, so a deadline that
-        // passes during it cannot discard the output of a finished command.
-        match result {
-            Ok(Ok(Polled::Done(output))) => {
+        // The terminate runs outside `stop`, so a deadline or cancellation
+        // that fires as the command finishes cannot discard its output.
+        match polled {
+            Ok(Ok(PollOutcome::Done(output))) => {
                 self.terminate_best_effort(&command_id).await;
                 Ok(output)
             }
-            Ok(Ok(Polled::OverCap(cap))) => {
+            Ok(Ok(PollOutcome::OverCap(cap))) => {
                 self.terminate_best_effort(&command_id).await;
                 Err(WinrmError::OutputLimit {
                     kind: crate::error::OutputKind::CommandOutput,
                     limit: cap,
                 })
             }
-            // A failed Receive or Send says nothing about the command: no signal.
-            Ok(Err(e)) => Err(e),
-            Err(_) => {
+            Ok(Err(ShellRunError::Stdin(e))) => {
+                // A stdin-streamed `powershell.exe -Command -` left without
+                // `End="true"` stays blocked on stdin until terminated.
                 self.terminate_best_effort(&command_id).await;
-                Err(WinrmError::Timeout(deadline_secs))
+                Err(e)
+            }
+            // A failed Receive says nothing about the command: no signal.
+            Ok(Err(ShellRunError::Receive(e))) => Err(e),
+            Err(reason) => {
+                self.terminate_best_effort(&command_id).await;
+                Err(reason)
             }
         }
     }
 
-    /// Poll `command_id` under this shell's `ResourceURI` until it finishes or
-    /// its raw output exceeds `max_output`.
-    async fn poll_command(
+    /// Execute `command` while honouring `stop`; if `stop` fires after the
+    /// Execute future has been polled, drain it within `cleanup_budget()` and
+    /// terminate any started command so reusable shells do not leak processes.
+    async fn execute_command_bounded(
         &self,
-        command_id: &str,
-        max_output: Option<usize>,
-        early_polls: Vec<ReceiveOutput>,
-    ) -> Result<Polled, WinrmError> {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut stderr_decoder = ClixmlDecoder::new();
-        // Raw bytes received, so the cap also bounds stderr still
-        // buffered in the decoder.
-        let mut received = 0usize;
-        let mut exit_code: Option<i32> = None;
-        let mut prefetched = early_polls.into_iter();
-
-        let mut pacer = PollPacer::default();
-
-        loop {
-            let polled_at = tokio::time::Instant::now();
-            let output: ReceiveOutput = match prefetched.next() {
-                Some(poll) => poll,
-                None => {
-                    self.client
-                        .receive_output_raw_with_uri(
-                            &self.host,
-                            &self.shell_id,
-                            command_id,
-                            &self.resource_uri,
-                        )
-                        .await?
+        command: &str,
+        args: &[&str],
+        mut stop: std::pin::Pin<&mut impl Future<Output = WinrmError>>,
+    ) -> Result<String, WinrmError> {
+        let mut execute = pin!(self.client.execute_command_with_uri(
+            &self.host,
+            &self.shell_id,
+            command,
+            args,
+            &self.resource_uri,
+        ));
+        let mut execute_polled = false;
+        let outcome = {
+            let mut execute_fut = std::future::poll_fn(|cx| {
+                execute_polled = true;
+                execute.as_mut().poll(cx)
+            });
+            tokio::select! {
+                biased;
+                reason = &mut stop => Err(reason),
+                started = &mut execute_fut => Ok(started),
+            }
+        };
+        match outcome {
+            Ok(Ok(cid)) => {
+                debug!(command_id = ?cid, "shell command started");
+                Ok(cid)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(reason) => {
+                if execute_polled
+                    && let Ok(cid) =
+                        crate::client::bounded(self.client.cleanup_budget(), &mut execute).await
+                {
+                    self.terminate_best_effort(&cid).await;
                 }
-            };
-            // An exit code without the Done state is not progress: only Done
-            // ends the loop, so a server answering that at once is paced.
-            let progressed = !output.stdout.is_empty() || !output.stderr.is_empty() || output.done;
-            received = received
-                .saturating_add(output.stdout.len())
-                .saturating_add(output.stderr.len());
-            stdout.extend_from_slice(&output.stdout);
-            stderr.extend(stderr_decoder.push(&output.stderr));
-
-            if let Some(cap) = max_output
-                && received > cap
-            {
-                return Ok(Polled::OverCap(cap));
-            }
-
-            exit_code = output.exit_code.or(exit_code);
-
-            if output.done {
-                break;
-            }
-
-            if let Some(d) = pacer.delay_after(polled_at.elapsed(), progressed) {
-                debug!(delay = ?d, "pacing a quick empty poll");
-                tokio::time::sleep(d).await;
+                Err(reason)
             }
         }
-        stderr.extend(stderr_decoder.finish());
+    }
 
-        Ok(Polled::Done(CommandOutput {
-            stdout,
-            stderr,
-            exit_code: exit_code.unwrap_or(-1),
-        }))
+    /// Send a terminate signal to `command_id` under this shell's `ResourceURI`.
+    pub(super) async fn signal_terminate(&self, command_id: &str) -> Result<(), WinrmError> {
+        self.client
+            .signal_terminate_with_uri(&self.host, &self.shell_id, command_id, &self.resource_uri)
+            .await
     }
 
     /// Best effort: tell `command_id` to terminate, bounded by the client's
     /// clean-up budget; a failure is logged at debug and ignored, so it never
     /// replaces the result of the call.
-    async fn terminate_best_effort(&self, command_id: &str) {
+    pub(super) async fn terminate_best_effort(&self, command_id: &str) {
         crate::client::bounded(
             self.client.cleanup_budget(),
-            self.client.signal_terminate_with_uri(
-                &self.host,
-                &self.shell_id,
-                command_id,
-                &self.resource_uri,
-            ),
+            self.signal_terminate(command_id),
         )
         .await
         .inspect_err(|e| debug!(error = %e, "failed to terminate command (best-effort)"))
@@ -336,13 +385,14 @@ impl<'a> Shell<'a> {
 
     /// Execute a command with cancellation support.
     ///
-    /// Like [`run_command`](Self::run_command), but can be cancelled via a
-    /// [`CancellationToken`](crate::CancellationToken). When cancelled the
-    /// call in flight is dropped and [`WinrmError::Cancelled`] is returned; no
-    /// signal is sent, so the command keeps running until
-    /// [`signal_ctrl_c`](Self::signal_ctrl_c) (via
-    /// [`start_command`](Self::start_command)) or the shell's deletion stops
-    /// it.
+    /// Like [`run_command`](Self::run_command) (keeping its default
+    /// `2 * operation_timeout_secs` deadline), but can be cancelled via a
+    /// [`CancellationToken`](crate::CancellationToken). A token that is
+    /// already cancelled returns [`WinrmError::Cancelled`] at once without
+    /// sending anything. When cancelled after the command has started, a
+    /// best-effort terminate signal (bounded by `operation_timeout_secs`, at
+    /// most 10 s) is sent and [`WinrmError::Cancelled`] is returned while the
+    /// shell stays open.
     ///
     /// See [`WinrmClient::run_command`](crate::WinrmClient::run_command) (Arguments) for
     /// how `args` reach the host.
@@ -357,16 +407,41 @@ impl<'a> Shell<'a> {
         args: &[&str],
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<CommandOutput, WinrmError> {
-        // Honour a pre-cancelled token deterministically; see the
-        // equivalent fix on `WinrmClient::run_command_with_cancel`.
+        // Honour a pre-cancelled token deterministically: nothing is sent.
         if cancel.is_cancelled() {
             return Err(WinrmError::Cancelled);
         }
-        tokio::select! {
-            result = self.run_command(command, args) => result,
-            () = cancel.cancelled() => {
-                Err(WinrmError::Cancelled)
+        let deadline_secs = run_command_deadline_secs(self.client.config().operation_timeout_secs);
+        let stop = async move {
+            tokio::select! {
+                biased;
+                reason = cancelled(cancel) => reason,
+                reason = shell_default_deadline(deadline_secs) => reason,
             }
+        };
+        self.run_command_until(command, args, None, stop).await
+    }
+
+    /// Shared PowerShell dispatch for `Self::run_powershell*`.
+    async fn run_powershell_until(
+        &self,
+        script: &str,
+        stop: impl Future<Output = WinrmError>,
+    ) -> Result<CommandOutput, WinrmError> {
+        if crate::command::encoded_powershell_fits(script, self.client.non_interactive_powershell())
+        {
+            let encoded = crate::command::encode_powershell_command(script);
+            self.run_command_until(
+                crate::command::POWERSHELL_EXE,
+                &self.client.powershell_args(&encoded),
+                None,
+                stop,
+            )
+            .await
+        } else {
+            let args = self.client.powershell_stdin_args();
+            self.run_command_until(crate::command::POWERSHELL_EXE, &args, Some(script), stop)
+                .await
         }
     }
 
@@ -419,29 +494,47 @@ impl<'a> Shell<'a> {
     /// not an error of the call: PowerShell reports it on stderr and in the
     /// exit code of the [`CommandOutput`].
     pub async fn run_powershell(&self, script: &str) -> Result<CommandOutput, WinrmError> {
-        if crate::command::encoded_powershell_fits(script, self.client.non_interactive_powershell())
-        {
-            let encoded = crate::command::encode_powershell_command(script);
-            self.run_command(
-                crate::command::POWERSHELL_EXE,
-                &self.client.powershell_args(&encoded),
-            )
+        let deadline_secs = run_command_deadline_secs(self.client.config().operation_timeout_secs);
+        self.run_powershell_until(script, shell_default_deadline(deadline_secs))
             .await
-        } else {
-            let args = self.client.powershell_stdin_args();
-            self.run_command_core(crate::command::POWERSHELL_EXE, &args, Some(script))
-                .await
-        }
+    }
+
+    /// Execute a PowerShell script in this shell with an explicit total time
+    /// limit.
+    ///
+    /// Like [`run_powershell`](Self::run_powershell), including automatic
+    /// stdin streaming for scripts that exceed the `cmd.exe` command-line
+    /// budget, but replaces the default `2 * operation_timeout_secs` deadline
+    /// with `timeout`. On expiry after the script has started, a best-effort
+    /// terminate signal (bounded by `operation_timeout_secs`, at most 10 s) is
+    /// sent and [`WinrmError::Timeout`] is returned with `timeout` rounded up
+    /// to whole seconds (at least 1); the shell stays open.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`run_powershell`](Self::run_powershell), with
+    /// [`WinrmError::Timeout`] when `timeout` passes first.
+    pub async fn run_powershell_with_timeout(
+        &self,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<CommandOutput, WinrmError> {
+        self.run_powershell_until(script, deadline_stop(timeout))
+            .await
     }
 
     /// Execute a PowerShell script with cancellation support.
     ///
-    /// Like [`run_powershell`](Self::run_powershell), including automatic
-    /// stdin streaming for scripts that exceed the `cmd.exe` command-line
-    /// budget, but can be cancelled via a
-    /// [`CancellationToken`](crate::CancellationToken). It starts PowerShell by
-    /// the same full path as [`run_powershell`](Self::run_powershell) (never
-    /// the 32-bit one).
+    /// Like [`run_powershell`](Self::run_powershell) (keeping its default
+    /// `2 * operation_timeout_secs` deadline and automatic stdin streaming for
+    /// scripts that exceed the `cmd.exe` command-line budget), but can be
+    /// cancelled via a [`CancellationToken`](crate::CancellationToken). A token
+    /// that is already cancelled returns [`WinrmError::Cancelled`] at once
+    /// without sending anything. When cancelled after the script has started,
+    /// a best-effort terminate signal (bounded by `operation_timeout_secs`, at
+    /// most 10 s) is sent and [`WinrmError::Cancelled`] is returned while the
+    /// shell stays open. It starts PowerShell by the same full path as
+    /// [`run_powershell`](Self::run_powershell) (never the 32-bit one).
     ///
     /// # Errors
     ///
@@ -455,9 +548,109 @@ impl<'a> Shell<'a> {
         if cancel.is_cancelled() {
             return Err(WinrmError::Cancelled);
         }
-        tokio::select! {
-            result = self.run_powershell(script) => result,
-            () = cancel.cancelled() => Err(WinrmError::Cancelled),
+        let deadline_secs = run_command_deadline_secs(self.client.config().operation_timeout_secs);
+        let stop = async move {
+            tokio::select! {
+                biased;
+                reason = cancelled(cancel) => reason,
+                reason = shell_default_deadline(deadline_secs) => reason,
+            }
+        };
+        self.run_powershell_until(script, stop).await
+    }
+
+    /// Start a command and return a high-level [`CommandStream`] yielding
+    /// incremental [`StreamEvent`] items.
+    ///
+    /// Prefer this over manual [`start_command`](Self::start_command) +
+    /// [`receive_next`](Self::receive_next) loops for UTF-8 text streams:
+    /// [`CommandStream`] handles poll pacing (`PollPacer`), `w:TimedOut` empty
+    /// polls, multi-byte UTF-8 reassembly across chunks, continuous PowerShell
+    /// CLIXML stderr decoding, optional timeout/cancellation/byte budgets, and
+    /// best-effort `signal_terminate` cleanup on completion or stop.
+    ///
+    /// See [`WinrmClient::run_command`](crate::WinrmClient::run_command) (Arguments) for
+    /// how `args` reach the host.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`start_command`](Self::start_command).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use winrm_rs::{Shell, StreamEvent, WinrmError};
+    /// # async fn example(shell: &Shell<'_>) -> Result<(), WinrmError> {
+    /// let mut stream = shell.stream_command("ping", &["-n", "4", "127.0.0.1"]).await?;
+    /// while let Some(event) = stream.next().await? {
+    ///     match event {
+    ///         StreamEvent::Stdout(text) => print!("{text}"),
+    ///         StreamEvent::Stderr(text) => eprint!("{text}"),
+    ///         StreamEvent::Exited(code) => println!("exit: {code:?}"),
+    ///         _ => {}
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn stream_command(
+        &self,
+        command: &str,
+        args: &[&str],
+    ) -> Result<CommandStream<'_>, WinrmError> {
+        let command_id = self.start_command(command, args).await?;
+        Ok(CommandStream::new(self, command_id, Vec::new()))
+    }
+
+    /// Start a PowerShell script and return a high-level [`CommandStream`]
+    /// yielding incremental [`StreamEvent`] items.
+    ///
+    /// Uses the same full-path PowerShell launch, `-NoProfile -NonInteractive`
+    /// setting, and automatic `-Command -` stdin streaming (> 8,100-character
+    /// command lines) as [`run_powershell`](Self::run_powershell). For large
+    /// scripts, the UTF-8 script body is streamed over stdin inside
+    /// `stream_powershell().await` before returning the [`CommandStream`]; if
+    /// sending stdin fails, the started remote process is terminated best
+    /// effort before returning the error.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`start_command`](Self::start_command) and (for large scripts
+    /// streamed over stdin) [`send_input`](Self::send_input), plus
+    /// [`WinrmError::Config`] when streaming a large non-ASCII script under a
+    /// non-UTF-8 [`WinrmConfig::codepage`](crate::WinrmConfig::codepage).
+    pub async fn stream_powershell(&self, script: &str) -> Result<CommandStream<'_>, WinrmError> {
+        if crate::command::encoded_powershell_fits(script, self.client.non_interactive_powershell())
+        {
+            let encoded = crate::command::encode_powershell_command(script);
+            self.stream_command(
+                crate::command::POWERSHELL_EXE,
+                &self.client.powershell_args(&encoded),
+            )
+            .await
+        } else {
+            self.client.validate_stdin_powershell_codepage(script)?;
+            let args = self.client.powershell_stdin_args();
+            let command_id = self
+                .start_command(crate::command::POWERSHELL_EXE, &args)
+                .await?;
+            match self
+                .client
+                .send_script_stdin(
+                    &self.host,
+                    &self.shell_id,
+                    &command_id,
+                    &self.resource_uri,
+                    script,
+                )
+                .await
+            {
+                Ok(early_polls) => Ok(CommandStream::new(self, command_id, early_polls)),
+                Err(err) => {
+                    self.terminate_best_effort(&command_id).await;
+                    Err(err)
+                }
+            }
         }
     }
 
@@ -678,6 +871,19 @@ impl<'a> Shell<'a> {
     /// [`SoapError::ParseError`](crate::SoapError::ParseError) for a stream
     /// that is not valid base64.
     pub async fn receive_next(&self, command_id: &str) -> Result<ReceiveOutput, WinrmError> {
+        let mut output = self.receive_raw(command_id).await?;
+
+        output.stderr = self
+            .stderr_decoders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .decode(command_id, &output.stderr, output.done);
+        Ok(output)
+    }
+
+    /// Poll one raw output chunk for `command_id` (no CLIXML decoding),
+    /// handling PSRP shells and turning `w:TimedOut` faults into empty polls.
+    pub(super) async fn receive_raw(&self, command_id: &str) -> Result<ReceiveOutput, WinrmError> {
         let endpoint = self.client.endpoint(&self.host);
         let config = self.client.config();
         let envelope = if self.is_psrp() {
@@ -710,14 +916,7 @@ impl<'a> Shell<'a> {
             soap::parse_receive_output_raw(&response).map_err(WinrmError::Soap)
         }
         .await;
-        let mut output = empty_poll_on_timeout(polled)?;
-
-        output.stderr = self
-            .stderr_decoders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .decode(command_id, &output.stderr, output.done);
-        Ok(output)
+        empty_poll_on_timeout(polled)
     }
 
     /// Get the shell ID.
@@ -805,6 +1004,13 @@ impl<'a> Shell<'a> {
         }
         Ok(std::mem::take(&mut self.shell_id))
     }
+}
+
+/// Distinguishes stdin delivery failure (where a started `powershell.exe -Command -`
+/// would stay blocked on stdin unless terminated) from Receive errors.
+enum ShellRunError {
+    Stdin(WinrmError),
+    Receive(WinrmError),
 }
 
 /// Commands tracked at once by [`StderrDecoders`]. WinRM caps a shell at 25

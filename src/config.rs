@@ -253,7 +253,11 @@ pub struct WinrmConfig {
     ///
     /// Stderr inside a PowerShell CLIXML document is decoded as UTF-8, so
     /// with any other code page its non-ASCII characters come out mangled
-    /// (typically replaced by U+FFFD).
+    /// (typically replaced by U+FFFD). Likewise, large non-ASCII PowerShell
+    /// scripts streamed over `stdin` (`-Command -`) require `codepage == 65001`
+    /// and are refused with [`WinrmError::Config`](crate::WinrmError::Config)
+    /// under any other code page so single-byte decoding cannot corrupt
+    /// [`quote_powershell_string`](crate::quote_powershell_string) literals.
     pub codepage: u32,
     /// Initial working directory for the remote shell (default: `None`).
     ///

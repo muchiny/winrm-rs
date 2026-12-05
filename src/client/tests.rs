@@ -1171,13 +1171,13 @@ async fn run_powershell_sends_the_flags_when_asked() {
     }
 }
 
-/// Every `run_powershell*` method, on the client and on a shell, passes
-/// the flags when asked and none when not.
+/// Every `run_powershell*` and `stream_powershell` method, on the client and on
+/// a shell, passes the flags when asked and none when not.
 #[tokio::test]
 async fn every_run_powershell_method_honours_the_option() {
     use std::time::Duration;
     for on in [true, false] {
-        for site in 0..5 {
+        for site in 0..7 {
             let server = MockServer::start().await;
             let client = client_with_non_interactive(server.address().port(), on);
             mount_ok(&server, SHELL_S1, 1).await;
@@ -1204,9 +1204,23 @@ async fn every_run_powershell_method_honours_the_option() {
                     let shell = client.open_shell("127.0.0.1").await.unwrap();
                     drop(shell.run_powershell("x").await.unwrap());
                 }
-                _ => {
+                4 => {
+                    let shell = client.open_shell("127.0.0.1").await.unwrap();
+                    drop(
+                        shell
+                            .run_powershell_with_timeout("x", Duration::from_secs(30))
+                            .await
+                            .unwrap(),
+                    );
+                }
+                5 => {
                     let shell = client.open_shell("127.0.0.1").await.unwrap();
                     drop(shell.run_powershell_with_cancel("x", token).await.unwrap());
+                }
+                _ => {
+                    let shell = client.open_shell("127.0.0.1").await.unwrap();
+                    let mut stream = shell.stream_powershell("x").await.unwrap();
+                    while stream.next().await.unwrap().is_some() {}
                 }
             }
 
@@ -5415,5 +5429,59 @@ async fn run_powershell_large_script_timeout_cancel_and_early_exit() {
     assert!(
         matches!(err, WinrmError::Soap(crate::error::SoapError::Fault { .. })),
         "expected Send SOAP fault, got {err:?}"
+    );
+
+    // Runaway Receive flood after Send SOAP fault must stop at max_output_bytes
+    // immediately instead of buffering for 2 s.
+    let flood = MockServer::start().await;
+    let flood_config = WinrmConfig {
+        max_output_bytes: Some(16),
+        ..basic_config(flood.address().port())
+    };
+    let flood_client = WinrmClient::new(flood_config, test_creds()).unwrap();
+    Mock::given(method("POST"))
+        .and(body_string_contains("transfer/Create"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SHELL_S1))
+        .mount(&flood)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Command"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(COMMAND_C1))
+        .mount(&flood)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Send"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_string(soap_fault("w:InvalidOperation", "Send rejected")),
+        )
+        .mount(&flood)
+        .await;
+    let big_chunk = B64.encode([b'X'; 32]);
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stdout" CommandId="C1">{big_chunk}</rsp:Stream>
+                <rsp:CommandState CommandId="C1" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Running"/>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+        )))
+        .mount(&flood)
+        .await;
+    mount_ok(&flood, EMPTY_BODY, u64::MAX).await;
+
+    let started = std::time::Instant::now();
+    let err = flood_client
+        .run_powershell("127.0.0.1", &large)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WinrmError::Soap(crate::error::SoapError::Fault { .. })),
+        "expected Send fault on drain flood abort, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "drain_early_exit did not abort promptly on cap overflow: {:?}",
+        started.elapsed()
     );
 }

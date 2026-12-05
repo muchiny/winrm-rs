@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **High-level streaming API**: `CommandStream`, `StreamEvent`
+  (`Stdout(String)`, `Stderr(String)`, `Exited(Option<i32>)`,
+  `#[non_exhaustive]`), `Shell::stream_command`, and
+  `Shell::stream_powershell` (supporting both `-EncodedCommand` and large
+  `-Command -` stdin scripts). Encapsulates adaptive polling backoff on empty
+  polls and `w:TimedOut` faults, incremental UTF-8 multi-byte reassembly,
+  continuous PowerShell CLIXML `stderr` decoding, per-stream
+  `with_timeout` / `with_cancel` / `with_max_output_bytes`, interactive
+  `send_input` / `signal_ctrl_c` / `terminate` / `command_id`, and
+  best-effort `signal_terminate` cleanup.
+- **Shell timeout parity**: `Shell::run_command_with_timeout` and
+  `Shell::run_powershell_with_timeout` bound a command run inside a reusable
+  `Shell` without tearing down the shell itself, sending best-effort
+  `signal_terminate` on expiry.
 - **Streaming file transfers with composable options**: `TransferOptions`,
   `TransferProgress`, `WinrmClient::upload_file_with_progress`,
   `WinrmClient::upload_file_with_options`,
@@ -39,12 +53,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (including staged-in-place commits for hard-linked or cross-owner targets),
   and lifts the former 48 MiB `max_output_bytes` ceiling in favour of
   `max_download_bytes`.
-- **Large PowerShell scripts (> 8,100 characters)**: all five
-  `run_powershell*` methods on `WinrmClient` and `Shell` automatically
-  switch from `-EncodedCommand` to `-Command -` and stream UTF-8 chunks over
-  `stdin` (`Send`, relying on `WINRS_CODEPAGE=65001`) whenever the encoded
-  command line would exceed `cmd.exe`'s 8,191-character limit, preserving
-  stdout, exit codes, and CLIXML stderr decoding.
+- **Large PowerShell scripts (> 8,100 characters)**: all
+  `run_powershell*` and `stream_powershell` methods on `WinrmClient` and
+  `Shell` automatically switch from `-EncodedCommand` to `-Command -` and
+  stream UTF-8 chunks over `stdin` (`Send`, relying on `WINRS_CODEPAGE=65001`)
+  whenever the encoded command line would exceed `cmd.exe`'s 8,191-character
+  limit, preserving stdout, exit codes, and CLIXML stderr decoding. Scripts
+  containing non-ASCII characters that take the `stdin` path are refused with
+  `WinrmError::Config` when `WinrmConfig::codepage` is not `65001` (UTF-8).
+- **Shell cancellation & shared polling cleanup**:
+  `Shell::run_command_with_cancel` and `Shell::run_powershell_with_cancel`
+  now send a bounded best-effort `signal_terminate` on cancellation (including
+  mid-`Execute` cancellation and `stdin` write failures) rather than leaving
+  an orphaned process inside the reusable `Shell`. All command-polling paths
+  now share a single implementation that checks `max_output_bytes` before
+  allocating or decoding incoming chunks, bounds early-exit draining on
+  `stdin` runs, and reclaims oversized `ClixmlDecoder` buffer capacity once
+  drained.
+- `examples/streaming.rs` now demonstrates `Shell::stream_command` and
+  `StreamEvent` instead of manual `receive_next` polling.
 
 ## [3.1.0] - 2026-12-03
 

@@ -22,6 +22,14 @@ use crate::shell::{Shell, ShellKind};
 use crate::soap;
 use crate::transport::{HttpTransport, TransportOptions};
 
+/// How [`WinrmClient::poll_command_output`] ended.
+pub(crate) enum PollOutcome {
+    /// The command reached `Done`.
+    Done(CommandOutput),
+    /// Raw stdout + stderr bytes exceeded `max_output_bytes`.
+    OverCap(usize),
+}
+
 /// Async WinRM (WS-Management) HTTP client.
 ///
 /// Manages the full remote-shell lifecycle: create a shell, execute commands,
@@ -654,9 +662,34 @@ impl WinrmClient {
         }
     }
 
+    /// Refuse streaming a large non-ASCII PowerShell script over `stdin` when
+    /// `WinrmConfig::codepage` is not `65001` (UTF-8).
+    ///
+    /// Under single-byte ANSI code pages (such as CP1252), UTF-8 continuation
+    /// bytes like `0x82`/`0x91`/`0x92` decode to PowerShell typographic single
+    /// quotes (`‚`/`‘`/`’`), which could break out of `quote_powershell_string`
+    /// literals.
+    pub(crate) fn validate_stdin_powershell_codepage(
+        &self,
+        script: &str,
+    ) -> Result<(), WinrmError> {
+        if !script.is_ascii() && self.config().codepage != 65001 {
+            return Err(WinrmError::Config(format!(
+                "large non-ASCII PowerShell scripts streamed via stdin require \
+                 WinrmConfig::codepage == 65001 (UTF-8), got {}",
+                self.config().codepage
+            )));
+        }
+        Ok(())
+    }
+
     /// Bounded `Receive` drain used when a `Send` fails with a SOAP fault:
     /// returns `Some(polls)` only if the command reaches `Done` within the
     /// short probe budget (meaning it really exited early).
+    ///
+    /// Caps buffered bytes at `WinrmConfig::max_output_bytes` (or 4 MiB when
+    /// uncapped) and at most 64 polls so a hostile server faulting on `Send`
+    /// cannot force unbounded memory allocation during the drain.
     pub(crate) async fn drain_early_exit(
         &self,
         host: &str,
@@ -664,11 +697,19 @@ impl WinrmClient {
         command_id: &str,
         resource_uri: &str,
     ) -> Option<Vec<soap::ReceiveOutput>> {
+        const FALLBACK_DRAIN_CAP: usize = 4 * 1024 * 1024;
+        const MAX_DRAIN_POLLS: usize = 64;
+
+        let drain_cap = self.config().max_output_bytes.unwrap_or(FALLBACK_DRAIN_CAP);
         let budget = self.cleanup_budget().min(Duration::from_secs(2));
         let deadline = Instant::now().checked_add(budget);
         let mut polls = Vec::new();
+        let mut received = 0usize;
         let mut pacer = PollPacer::default();
         loop {
+            if polls.len() >= MAX_DRAIN_POLLS {
+                return None;
+            }
             let remaining = match deadline {
                 Some(at) => at.checked_duration_since(Instant::now())?,
                 None => budget,
@@ -684,7 +725,20 @@ impl WinrmClient {
             .await
             .ok()?;
             let progressed = !poll.stdout.is_empty() || !poll.stderr.is_empty() || poll.done;
+            received = received
+                .saturating_add(poll.stdout.len())
+                .saturating_add(poll.stderr.len());
             let done = poll.done;
+            if received > drain_cap {
+                // Keep a single final over-cap poll so the caller reports
+                // `WinrmError::OutputLimit` rather than an opaque Send fault;
+                // abort immediately on multi-poll floods.
+                if done && polls.is_empty() {
+                    polls.push(poll);
+                    return Some(polls);
+                }
+                return None;
+            }
             polls.push(poll);
             if done {
                 return Some(polls);
@@ -894,6 +948,9 @@ impl WinrmClient {
 
         validate_shell_config(self.transport.config())?;
         validate_command_args(command, args)?;
+        if let Some(script) = stdin_script {
+            self.validate_stdin_powershell_codepage(script)?;
+        }
 
         let mut create = pin!(self.create_shell(host));
         let shell_id = tokio::select! {
@@ -929,14 +986,32 @@ impl WinrmClient {
         };
 
         match polled {
-            Ok(result) => {
-                // The command ended on its own: the clean-up runs outside
-                // the stop, so a late deadline cannot discard its output.
-                // Only a command that completed is signalled (a failed
-                // Receive leaves it to the shell Delete).
-                let finished = result.is_ok().then_some(command_id.as_deref()).flatten();
-                self.release_shell(host, &shell_id, finished, budget).await;
-                result
+            Ok(Ok(PollOutcome::Done(output))) => {
+                // The command ended on its own: clean-up runs outside `stop`,
+                // so a late deadline cannot discard its output.
+                self.release_shell(host, &shell_id, command_id.as_deref(), budget)
+                    .await;
+                Ok(output)
+            }
+            Ok(Ok(PollOutcome::OverCap(cap))) => {
+                // Terminate and delete outside `stop` so a late timeout/cancel
+                // cannot overwrite `OutputLimit` or duplicate `Signal`.
+                self.release_shell(
+                    host,
+                    &shell_id,
+                    command_id.as_deref(),
+                    Some(self.cleanup_budget()),
+                )
+                .await;
+                Err(WinrmError::OutputLimit {
+                    kind: crate::error::OutputKind::CommandOutput,
+                    limit: cap,
+                })
+            }
+            Ok(Err(e)) => {
+                // A failed Execute, Send, or Receive leaves teardown to Delete.
+                self.release_shell(host, &shell_id, None, budget).await;
+                Err(e)
             }
             Err(reason) => {
                 let budget = Some(self.cleanup_budget());
@@ -974,11 +1049,13 @@ impl WinrmClient {
         Duration::from_secs(self.transport.config().operation_timeout_secs.clamp(1, 10))
     }
 
-    /// Run a command in an existing shell, polling output until completion.
+    /// Run a command in an existing shell, polling output until completion or
+    /// `max_output_bytes`.
     ///
     /// `started` receives the command id as soon as the command is running,
     /// so a caller that drops this future (a deadline) can still signal it.
-    /// Signalling the finished command is the caller's job.
+    /// Signalling the finished or over-cap command is the caller's job so it
+    /// runs outside any `tokio::select!`.
     async fn run_in_shell(
         &self,
         host: &str,
@@ -987,7 +1064,7 @@ impl WinrmClient {
         args: &[&str],
         stdin_script: Option<&str>,
         started: &mut Option<String>,
-    ) -> Result<CommandOutput, WinrmError> {
+    ) -> Result<PollOutcome, WinrmError> {
         let command_id = self.execute_command(host, shell_id, command, args).await?;
         debug!(command_id = ?command_id, "WinRM command started");
         let command_id: &str = started.insert(command_id);
@@ -1006,19 +1083,30 @@ impl WinrmClient {
             None => Vec::new(),
         };
 
-        self.collect_command_output(host, shell_id, command_id, early_polls)
-            .await
+        self.poll_command_output(
+            host,
+            shell_id,
+            command_id,
+            soap::namespaces::RESOURCE_URI_CMD,
+            early_polls,
+        )
+        .await
     }
 
-    /// Poll `command_id` until `Done`, accumulating stdout, CLIXML-decoded
-    /// stderr, and enforcing `max_output_bytes`.
-    async fn collect_command_output(
+    /// Poll `command_id` under `resource_uri` until `Done` or until raw
+    /// received bytes exceed `max_output_bytes`.
+    ///
+    /// Shared by [`WinrmClient::run_in_shell`] and [`Shell::run_command`].
+    /// Checks `received > cap` before allocating into `stdout` or feeding
+    /// `ClixmlDecoder` so an oversized poll never allocates past the cap.
+    pub(crate) async fn poll_command_output(
         &self,
         host: &str,
         shell_id: &str,
         command_id: &str,
+        resource_uri: &str,
         early_polls: Vec<soap::ReceiveOutput>,
-    ) -> Result<CommandOutput, WinrmError> {
+    ) -> Result<PollOutcome, WinrmError> {
         let max_output = self.transport.config().max_output_bytes;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -1033,9 +1121,13 @@ impl WinrmClient {
 
         loop {
             let polled_at = tokio::time::Instant::now();
-            let output = match prefetched.next() {
-                Some(poll) => poll,
-                None => self.receive_output_raw(host, shell_id, command_id).await?,
+            let (output, from_network) = match prefetched.next() {
+                Some(poll) => (poll, false),
+                None => (
+                    self.receive_output_raw_with_uri(host, shell_id, command_id, resource_uri)
+                        .await?,
+                    true,
+                ),
             };
             // An exit code without the Done state is not progress: only Done
             // ends the loop, so a server answering that at once is paced.
@@ -1043,45 +1135,33 @@ impl WinrmClient {
             received = received
                 .saturating_add(output.stdout.len())
                 .saturating_add(output.stderr.len());
-            stdout.extend_from_slice(&output.stdout);
-            stderr.extend(stderr_decoder.push(&output.stderr));
 
             if let Some(cap) = max_output
                 && received > cap
             {
-                bounded(
-                    self.cleanup_budget(),
-                    self.signal_terminate(host, shell_id, command_id),
-                )
-                .await
-                .inspect_err(|e| debug!(error = %e, "failed to terminate command (best-effort)"))
-                .ok();
-                return Err(WinrmError::OutputLimit {
-                    kind: crate::error::OutputKind::CommandOutput,
-                    limit: cap,
-                });
+                return Ok(PollOutcome::OverCap(cap));
             }
 
-            if output.exit_code.is_some() {
-                exit_code = output.exit_code;
-            }
+            stdout.extend_from_slice(&output.stdout);
+            stderr.extend(stderr_decoder.push(&output.stderr));
+            exit_code = output.exit_code.or(exit_code);
 
             if output.done {
                 break;
             }
 
-            if let Some(d) = pacer.delay_after(polled_at.elapsed(), progressed) {
+            if from_network && let Some(d) = pacer.delay_after(polled_at.elapsed(), progressed) {
                 debug!(delay = ?d, "pacing a quick empty poll");
                 tokio::time::sleep(d).await;
             }
         }
         stderr.extend(stderr_decoder.finish());
 
-        Ok(CommandOutput {
+        Ok(PollOutcome::Done(CommandOutput {
             stdout,
             stderr,
             exit_code: exit_code.unwrap_or(-1),
-        })
+        }))
     }
 
     /// Run a PowerShell script on a remote host.
@@ -1701,7 +1781,7 @@ fn check_wql_cap(items: &str, cap: Option<usize>) -> Result<(), WinrmError> {
 /// The stop of a `*_with_timeout` call: resolves to [`WinrmError::Timeout`]
 /// once `timeout` has elapsed, counted from the moment this is called. A
 /// `timeout` too large to add to the current time never elapses.
-fn deadline_stop(timeout: Duration) -> impl Future<Output = WinrmError> {
+pub(crate) fn deadline_stop(timeout: Duration) -> impl Future<Output = WinrmError> {
     let deadline = Instant::now().checked_add(timeout);
     let secs = timeout_secs(timeout);
     async move {
@@ -1718,7 +1798,7 @@ fn deadline_stop(timeout: Duration) -> impl Future<Output = WinrmError> {
 
 /// The stop of a `*_with_cancel` call: resolves to [`WinrmError::Cancelled`]
 /// once `cancel` is cancelled.
-async fn cancelled(cancel: tokio_util::sync::CancellationToken) -> WinrmError {
+pub(crate) async fn cancelled(cancel: tokio_util::sync::CancellationToken) -> WinrmError {
     cancel.cancelled().await;
     WinrmError::Cancelled
 }

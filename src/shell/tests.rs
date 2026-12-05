@@ -1,7 +1,7 @@
 use crate::client::WinrmClient;
 use crate::config::{AuthMethod, EncryptionMode, WinrmConfig, WinrmCredentials};
 use crate::error::WinrmError;
-use crate::shell::ShellKind;
+use crate::shell::{ShellKind, StreamEvent};
 use wiremock::matchers::{body_string_contains, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1358,7 +1358,7 @@ async fn shell_run_command_sends_one_terminate_after_done() {
 }
 
 #[tokio::test]
-async fn shell_run_command_with_cancel_still_sends_no_signal() {
+async fn shell_run_command_with_cancel_terminates_the_command() {
     use std::time::Duration;
     let server = MockServer::start().await;
     mount_open_shell_and_command(&server).await;
@@ -1375,7 +1375,7 @@ async fn shell_run_command_with_cancel_still_sends_no_signal() {
     let canceller = {
         let token = token.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
             token.cancel();
         })
     };
@@ -1387,8 +1387,7 @@ async fn shell_run_command_with_cancel_still_sends_no_signal() {
     canceller.await.unwrap();
 
     assert!(matches!(err, WinrmError::Cancelled), "got {err:?}");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(terminate_count(&server).await, 0);
+    assert_eq!(terminate_count(&server).await, 1);
 }
 
 #[tokio::test]
@@ -2075,4 +2074,1017 @@ async fn shell_run_powershell_streams_large_script_over_stdin() {
         .0;
     let decoded = B64.decode(stream_b64).unwrap();
     assert_eq!(decoded, format!("{script}\r\n\r\n").into_bytes());
+}
+
+#[tokio::test]
+async fn shell_run_command_with_cancel_bounds_hanging_terminate() {
+    use std::time::{Duration, Instant};
+
+    let server = MockServer::start().await;
+    mount_open_shell_and_command(&server).await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(DONE_OK)
+                .set_delay(Duration::from_secs(30)),
+        )
+        .mount(&server)
+        .await;
+
+    let config = WinrmConfig {
+        operation_timeout_secs: 1,
+        ..basic_config(server.address().port())
+    };
+    let client = WinrmClient::new(config, test_creds()).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+    let token = crate::CancellationToken::new();
+    let trigger = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let err = shell
+        .run_command_with_cancel("hang", &[], token)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, WinrmError::Cancelled), "got {err:?}");
+    // 100 ms until cancel + 1 s cleanup budget for hanging Signal.
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "terminate was not bounded: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn shell_run_powershell_with_cancel_terminates_short_and_large_scripts() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_RECEIVE, ACTION_SEND, ACTION_SIGNAL,
+    };
+    use std::time::Duration;
+
+    let large = format!("# {}\nStart-Sleep 60", "p".repeat(20_000));
+    for script in ["Start-Sleep 60", large.as_str()] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_CREATE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-C</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_COMMAND))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>CMD-C</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SEND))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_RECEIVE))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(DONE_OK)
+                    .set_delay(Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SIGNAL))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let token = crate::CancellationToken::new();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            trigger.cancel();
+        });
+
+        let err = shell
+            .run_powershell_with_cancel(script, token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WinrmError::Cancelled), "got {err:?}");
+        assert_eq!(terminate_count(&server).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn shell_run_command_with_timeout_honours_zero_expiry_and_override() {
+    use crate::soap::namespaces::ACTION_COMMAND;
+    use std::time::Duration;
+
+    // 1. Duration::ZERO returns Timeout(1) without sending Command.
+    {
+        let server = MockServer::start().await;
+        mount_ok(
+            &server,
+            "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>TS</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+            1,
+        )
+        .await;
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let err = shell
+            .run_command_with_timeout("cmd", &[], Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WinrmError::Timeout(1)), "got {err:?}");
+        let cmds = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| String::from_utf8_lossy(&r.body).contains(ACTION_COMMAND))
+            .count();
+        assert_eq!(cmds, 0);
+    }
+
+    // 2. Explicit short timeout terminates the command and rounds up to >= 1 s.
+    {
+        let server = MockServer::start().await;
+        mount_open_shell_and_command(&server).await;
+        mount_receive_and_signal(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_string(DONE_OK)
+                .set_delay(Duration::from_secs(5)),
+        )
+        .await;
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let err = shell
+            .run_command_with_timeout("slow", &[], Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WinrmError::Timeout(1)), "got {err:?}");
+        assert_eq!(terminate_count(&server).await, 1);
+    }
+
+    // 3. Explicit timeout longer than 2 * operation_timeout_secs lets the command finish.
+    {
+        let server = MockServer::start().await;
+        mount_open_shell_and_command(&server).await;
+        mount_receive_and_signal(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_string(DONE_OK)
+                .set_delay(Duration::from_millis(2300)),
+        )
+        .await;
+        let config = WinrmConfig {
+            operation_timeout_secs: 1, // default Shell::run_command would time out at 2 s
+            ..basic_config(server.address().port())
+        };
+        let client = WinrmClient::new(config, test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let out = shell
+            .run_command_with_timeout("longer", &[], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, b"ok");
+        assert_eq!(out.exit_code, 3);
+        assert_eq!(terminate_count(&server).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn shell_run_powershell_with_timeout_handles_short_and_large_scripts() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_RECEIVE, ACTION_SEND, ACTION_SIGNAL,
+    };
+    use std::time::Duration;
+
+    let large = format!("# {}\nWrite-Output 'ok'", "q".repeat(20_000));
+    for script in ["Write-Output 'ok'", large.as_str()] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_CREATE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-PT</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_COMMAND))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>CMD-PT</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SEND))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_RECEIVE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(DONE_OK))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SIGNAL))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let out = shell
+            .run_powershell_with_timeout(script, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, b"ok");
+        assert_eq!(out.exit_code, 3);
+    }
+}
+
+// === CommandStream & StreamEvent tests ===
+
+#[tokio::test]
+async fn command_stream_yields_split_utf8_clixml_timed_out_and_exited() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let server = MockServer::start().await;
+    mount_open_shell_and_command(&server).await;
+
+    // Poll 1: w:TimedOut fault -> transparent empty poll.
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(TIMED_OUT_FAULT))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    // Poll 2: first 2 bytes of '€' (0xE2, 0x82) on stdout + incomplete CLIXML on stderr.
+    let part1_out = B64.encode([0xE2_u8, 0x82]);
+    let part1_err = B64.encode(b"#< CLIXML\r\n<Objs><S S=\"Error\">err-\xc3");
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stdout" CommandId="TC">{part1_out}</rsp:Stream>
+                <rsp:Stream Name="stderr" CommandId="TC">{part1_err}</rsp:Stream>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+        )))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    // Poll 3: completing byte of '€' (0xAC) + " ok", completing CLIXML + 'é' (0xA9), Done + ExitCode 5.
+    let part2_out = B64.encode([0xAC_u8, b' ', b'o', b'k']);
+    let part2_err = B64.encode(b"\xa9</S></Objs>");
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:Stream Name="stdout" CommandId="TC">{part2_out}</rsp:Stream>
+                <rsp:Stream Name="stderr" CommandId="TC">{part2_err}</rsp:Stream>
+                <rsp:CommandState CommandId="TC" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                    <rsp:ExitCode>5</rsp:ExitCode>
+                </rsp:CommandState>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+        )))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(body_string_contains("signal/terminate"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+    let mut stream = shell.stream_command("echo", &["hi"]).await.unwrap();
+    assert_eq!(stream.command_id(), "TC");
+    let dbg = format!("{stream:?}");
+    assert!(dbg.contains("CommandStream") && dbg.contains("TC"), "{dbg}");
+
+    let mut events = Vec::new();
+    while let Some(ev) = stream.next().await.unwrap() {
+        events.push(ev);
+    }
+    // Calling next() again after completion returns Ok(None) without more requests.
+    assert_eq!(stream.next().await.unwrap(), None);
+    // Calling terminate() after clean completion is a no-op (no duplicate signal).
+    stream.terminate().await.unwrap();
+
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::Stdout("€ ok".into()),
+            StreamEvent::Stderr("err-é".into()),
+            StreamEvent::Exited(Some(5)),
+        ]
+    );
+    assert_eq!(terminate_count(&server).await, 1);
+}
+
+#[tokio::test]
+async fn command_stream_missing_exit_code_yields_exited_none() {
+    let server = MockServer::start().await;
+    mount_open_shell_and_command(&server).await;
+    mount_receive_and_signal(
+        &server,
+        ResponseTemplate::new(200).set_body_string(
+            r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                <rsp:CommandState CommandId="TC" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done"/>
+            </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
+        ),
+    )
+    .await;
+
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+    let mut stream = shell.stream_command("noop", &[]).await.unwrap();
+    assert_eq!(
+        stream.next().await.unwrap(),
+        Some(StreamEvent::Exited(None))
+    );
+    assert_eq!(stream.next().await.unwrap(), None);
+    assert_eq!(terminate_count(&server).await, 1);
+}
+
+#[tokio::test]
+async fn command_stream_paces_quick_empty_polls() {
+    use std::time::{Duration, Instant};
+
+    let server = MockServer::start().await;
+    mount_open_shell_and_command(&server).await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("windows/shell/Receive"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(TIMED_OUT_FAULT))
+        .up_to_n_times(6)
+        .mount(&server)
+        .await;
+    mount_receive_and_signal(&server, ResponseTemplate::new(200).set_body_string(DONE_OK)).await;
+
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+    let mut stream = shell.stream_command("quiet", &[]).await.unwrap();
+    let started = Instant::now();
+    let mut events = Vec::new();
+    while let Some(ev) = stream.next().await.unwrap() {
+        events.push(ev);
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::Stdout("ok".into()),
+            StreamEvent::Exited(Some(3))
+        ]
+    );
+    // 50 + 100 + 200 + 400 ms after 3rd..6th quick empty polls.
+    assert!(
+        elapsed >= Duration::from_millis(700) && elapsed < Duration::from_secs(5),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn command_stream_enforces_timeout_cancel_and_max_output_bytes_with_terminate() {
+    use std::time::Duration;
+
+    // 1. Pre-elapsed timeout (Duration::ZERO) terminates immediately without calling Receive.
+    {
+        let server = MockServer::start().await;
+        mount_open_shell_and_command(&server).await;
+        mount_receive_and_signal(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_string(DONE_OK)
+                .set_delay(Duration::from_secs(5)),
+        )
+        .await;
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let mut stream = shell
+            .stream_command("slow", &[])
+            .await
+            .unwrap()
+            .with_timeout(Duration::ZERO);
+        let err = stream.next().await.unwrap_err();
+        assert!(matches!(err, WinrmError::Timeout(1)), "got {err:?}");
+        assert_eq!(stream.next().await.unwrap(), None);
+        assert_eq!(terminate_count(&server).await, 1);
+    }
+
+    // 2. Mid-Receive cancellation terminates and returns Cancelled.
+    {
+        let server = MockServer::start().await;
+        mount_open_shell_and_command(&server).await;
+        mount_receive_and_signal(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_string(DONE_OK)
+                .set_delay(Duration::from_secs(5)),
+        )
+        .await;
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let token = crate::CancellationToken::new();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        let mut stream = shell
+            .stream_command("slow", &[])
+            .await
+            .unwrap()
+            .with_cancel(token)
+            .with_timeout(Duration::from_secs(30));
+        let err = stream.next().await.unwrap_err();
+        assert!(matches!(err, WinrmError::Cancelled), "got {err:?}");
+        assert_eq!(terminate_count(&server).await, 1);
+    }
+
+    // 3. Cancellation wakes up during PollPacer's 1 s backoff sleep promptly
+    //    (proves sleep_bounded actually listens to cancel instead of waiting 1 s).
+    {
+        use std::time::Instant;
+
+        let server = MockServer::start().await;
+        mount_open_shell_and_command(&server).await;
+        mount_receive_and_signal(
+            &server,
+            ResponseTemplate::new(500).set_body_string(TIMED_OUT_FAULT),
+        )
+        .await;
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let token = crate::CancellationToken::new();
+        let trigger = token.clone();
+        // Polls 1..2: 0 ms, poll 3: 50 ms, poll 4: 100 ms, poll 5: 200 ms,
+        // poll 6: 400 ms -> at ~750 ms poll 7 enters an 800 ms sleep; cancel at
+        // 850 ms must wake up well before 1550 ms.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(850)).await;
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        let mut stream = shell
+            .stream_command("spin", &[])
+            .await
+            .unwrap()
+            .with_cancel(token);
+        let err = stream.next().await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(matches!(err, WinrmError::Cancelled), "got {err:?}");
+        assert!(
+            elapsed < Duration::from_millis(1350),
+            "cancel did not wake PollPacer sleep promptly: {elapsed:?}"
+        );
+        assert_eq!(terminate_count(&server).await, 1);
+    }
+
+    // 4. max_output_bytes terminates command and returns OutputLimit.
+    {
+        let server = MockServer::start().await;
+        mount_open_shell_and_command(&server).await;
+        mount_receive_and_signal(
+            &server,
+            ResponseTemplate::new(200).set_body_string(
+                r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                    <rsp:Stream Name="stdout" CommandId="TC">aGVsbG8=</rsp:Stream>
+                </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
+            ),
+        )
+        .await;
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let mut stream = shell
+            .stream_command("noisy", &[])
+            .await
+            .unwrap()
+            .with_max_output_bytes(Some(4));
+        let err = stream.next().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                WinrmError::OutputLimit {
+                    kind: crate::OutputKind::CommandOutput,
+                    limit: 4
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(stream.next().await.unwrap(), None);
+        assert_eq!(terminate_count(&server).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn command_stream_supports_send_input_ctrl_c_and_early_terminate() {
+    use crate::soap::namespaces::{ACTION_SEND, ACTION_SIGNAL};
+
+    let server = MockServer::start().await;
+    mount_open_shell_and_command(&server).await;
+    for action in [ACTION_SEND, ACTION_SIGNAL] {
+        Mock::given(method("POST"))
+            .and(body_string_contains(action))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+    let stream = shell.stream_command("interactive", &[]).await.unwrap();
+    stream.send_input(b"hello\n", true).await.unwrap();
+    stream.signal_ctrl_c().await.unwrap();
+    stream.terminate().await.unwrap();
+
+    let bodies: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(bodies.iter().any(|b| b.contains(ACTION_SEND)));
+    assert!(bodies.iter().any(|b| b.contains("signal/ctrl_c")));
+    assert_eq!(terminate_count(&server).await, 1);
+}
+
+#[tokio::test]
+async fn shell_stream_powershell_handles_short_large_and_early_exit_scripts() {
+    use crate::soap::namespaces::{
+        ACTION_COMMAND, ACTION_CREATE, ACTION_RECEIVE, ACTION_SEND, ACTION_SIGNAL,
+    };
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let large = format!("# {}\nWrite-Output 'big'", "x".repeat(20_000));
+
+    // 1. Short script -> -EncodedCommand; large script -> -Command - + Send.
+    for (script, expect_stdin) in [("Write-Output 'small'", false), (large.as_str(), true)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_CREATE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-SP</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_COMMAND))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>CMD-SP</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SEND))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_RECEIVE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(DONE_OK))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SIGNAL))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let mut stream = shell.stream_powershell(script).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await.unwrap() {
+            events.push(ev);
+        }
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Stdout("ok".into()),
+                StreamEvent::Exited(Some(3))
+            ]
+        );
+        let bodies: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        let saw_send = bodies.iter().any(|b| b.contains(ACTION_SEND));
+        assert_eq!(saw_send, expect_stdin);
+    }
+
+    // 2. Large script exiting early during Send delivers prefetched stdout/stderr/Exited.
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_CREATE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-EA</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_COMMAND))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>CMD-EA</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SEND))
+            .respond_with(ResponseTemplate::new(500).set_body_string(
+                r#"<s:Envelope><s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text xml:lang="en-US">The pipe has been ended.</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"#,
+            ))
+            .mount(&server)
+            .await;
+        let clixml = b"#< CLIXML\r\n<Objs><S S=\"Error\">early-boom</S></Objs>";
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_RECEIVE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                    <rsp:Stream Name="stdout" CommandId="CMD-EA">{}</rsp:Stream>
+                    <rsp:Stream Name="stderr" CommandId="CMD-EA">{}</rsp:Stream>
+                    <rsp:CommandState CommandId="CMD-EA" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                        <rsp:ExitCode>42</rsp:ExitCode>
+                    </rsp:CommandState>
+                </rsp:ReceiveResponse></s:Body></s:Envelope>"#,
+                B64.encode(b"early-out"),
+                B64.encode(clixml),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SIGNAL))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let mut stream = shell.stream_powershell(&large).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await.unwrap() {
+            events.push(ev);
+        }
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Stdout("early-out".into()),
+                StreamEvent::Stderr("early-boom".into()),
+                StreamEvent::Exited(Some(42)),
+            ]
+        );
+        assert_eq!(terminate_count(&server).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn command_stream_paces_zero_event_clixml_chunks_and_covers_edge_cases() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use std::time::{Duration, Instant};
+
+    // 1. Zero-event CLIXML progress/whitespace chunks must NOT bypass PollPacer.
+    {
+        let server = MockServer::start().await;
+        mount_open_shell_and_command(&server).await;
+        let open_clixml = B64.encode(b"#< CLIXML\r\n<Objs>");
+        let progress_only = B64.encode(b"<Obj S=\"progress\"><S>spin</S></Obj>");
+        Mock::given(method("POST"))
+            .and(body_string_contains("windows/shell/Receive"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                    <rsp:Stream Name="stderr" CommandId="TC">{open_clixml}</rsp:Stream>
+                </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+            )))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("windows/shell/Receive"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                    <rsp:Stream Name="stderr" CommandId="TC">{progress_only}</rsp:Stream>
+                </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+            )))
+            .up_to_n_times(5)
+            .mount(&server)
+            .await;
+        mount_receive_and_signal(&server, ResponseTemplate::new(200).set_body_string(DONE_OK))
+            .await;
+
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let mut stream = shell.stream_command("clixml-spin", &[]).await.unwrap();
+        let started = Instant::now();
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await.unwrap() {
+            events.push(ev);
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Stdout("ok".into()),
+                StreamEvent::Exited(Some(3))
+            ]
+        );
+        // 6 consecutive 0-event polls -> 50 + 100 + 200 + 400 ms = 750 ms backoff.
+        assert!(
+            elapsed >= Duration::from_millis(700),
+            "0-event CLIXML chunks bypassed PollPacer: {elapsed:?}"
+        );
+    }
+
+    // 2. Pre-cancelled token, mid-Receive timeout (alone and alongside an
+    //    uncancelled token), Duration::MAX, transport error, and lone CLIXML
+    //    marker flushed on Done.
+    {
+        // Pre-cancelled token terminates immediately without calling Receive.
+        let server = MockServer::start().await;
+        mount_open_shell_and_command(&server).await;
+        mount_receive_and_signal(&server, ResponseTemplate::new(200).set_body_string(DONE_OK))
+            .await;
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let tok = crate::CancellationToken::new();
+        tok.cancel();
+        let mut stream = shell
+            .stream_command("pre", &[])
+            .await
+            .unwrap()
+            .with_cancel(tok);
+        assert!(matches!(stream.next().await, Err(WinrmError::Cancelled)));
+        assert_eq!(terminate_count(&server).await, 1);
+    }
+
+    {
+        // Timeout alone (no cancel) + timeout winning over uncancelled token.
+        for with_cancel in [false, true] {
+            let server = MockServer::start().await;
+            mount_open_shell_and_command(&server).await;
+            mount_receive_and_signal(
+                &server,
+                ResponseTemplate::new(200)
+                    .set_body_string(DONE_OK)
+                    .set_delay(Duration::from_secs(5)),
+            )
+            .await;
+            let client =
+                WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+            let shell = client.open_shell("127.0.0.1").await.unwrap();
+            let mut stream = shell
+                .stream_command("to", &[])
+                .await
+                .unwrap()
+                .with_timeout(Duration::from_millis(120));
+            if with_cancel {
+                stream = stream.with_cancel(crate::CancellationToken::new());
+            }
+            assert!(matches!(stream.next().await, Err(WinrmError::Timeout(1))));
+            assert_eq!(terminate_count(&server).await, 1);
+        }
+    }
+
+    {
+        // Receive transport error does not send terminate; stream.terminate() still works.
+        let server = MockServer::start().await;
+        mount_open_shell_and_command(&server).await;
+        mount_receive_and_signal(&server, ResponseTemplate::new(503).set_body_string("busy")).await;
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let mut stream = shell
+            .stream_command("err", &[])
+            .await
+            .unwrap()
+            .with_timeout(Duration::MAX);
+        assert!(matches!(
+            stream.next().await,
+            Err(WinrmError::HttpStatus { status: 503, .. })
+        ));
+        assert_eq!(terminate_count(&server).await, 0);
+        stream.terminate().await.unwrap();
+        assert_eq!(terminate_count(&server).await, 1);
+    }
+
+    {
+        // Held `#< CLIXML\r\n` marker followed by plain text flushes on Done.
+        let server = MockServer::start().await;
+        mount_open_shell_and_command(&server).await;
+        let lone_marker = B64.encode(b"#< CLIXML\r\nplain\r\n");
+        mount_receive_and_signal(
+            &server,
+            ResponseTemplate::new(200).set_body_string(format!(
+                r#"<s:Envelope><s:Body><rsp:ReceiveResponse>
+                    <rsp:Stream Name="stderr" CommandId="TC">{lone_marker}</rsp:Stream>
+                    <rsp:CommandState CommandId="TC" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done">
+                        <rsp:ExitCode>0</rsp:ExitCode>
+                    </rsp:CommandState>
+                </rsp:ReceiveResponse></s:Body></s:Envelope>"#
+            )),
+        )
+        .await;
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let mut stream = shell.stream_command("marker", &[]).await.unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await.unwrap() {
+            events.push(ev);
+        }
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Stderr("plain\r\n#< CLIXML\r\n".into()),
+                StreamEvent::Exited(Some(0)),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn shell_terminates_orphaned_command_on_stdin_failure_and_mid_execute_cancel() {
+    use crate::soap::namespaces::{ACTION_COMMAND, ACTION_CREATE, ACTION_SEND, ACTION_SIGNAL};
+    use std::time::Duration;
+
+    let large = format!("# {}\nWrite-Output 'hi'", "a".repeat(20_000));
+
+    // 1. Shell::stream_powershell and Shell::run_powershell terminate the started
+    //    `powershell.exe -Command -` when Send fails with a transport error.
+    for is_stream in [true, false] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_CREATE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-SF</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_COMMAND))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>CMD-SF</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SEND))
+            .respond_with(ResponseTemplate::new(503).set_body_string("send failed"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SIGNAL))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let err = if is_stream {
+            shell.stream_powershell(&large).await.unwrap_err()
+        } else {
+            shell.run_powershell(&large).await.unwrap_err()
+        };
+        assert!(
+            matches!(err, WinrmError::HttpStatus { status: 503, .. }),
+            "is_stream={is_stream}: {err:?}"
+        );
+        assert_eq!(
+            terminate_count(&server).await,
+            1,
+            "is_stream={is_stream}: orphaned powershell.exe -Command - was not terminated"
+        );
+    }
+
+    // 2. Cancelling Shell::run_command_with_cancel mid-Execute waits bounded for
+    //    CommandResponse and terminates the started command.
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_CREATE))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-EX</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_COMMAND))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(
+                        "<s:Envelope><s:Body><rsp:CommandResponse><rsp:CommandId>CMD-EX</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>",
+                    )
+                    .set_delay(Duration::from_millis(250)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(ACTION_SIGNAL))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("<s:Envelope><s:Body/></s:Envelope>"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = WinrmClient::new(basic_config(server.address().port()), test_creds()).unwrap();
+        let shell = client.open_shell("127.0.0.1").await.unwrap();
+        let tok = crate::CancellationToken::new();
+        let trigger = tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            trigger.cancel();
+        });
+        let err = shell
+            .run_command_with_cancel("slow-exec", &[], tok)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WinrmError::Cancelled), "got {err:?}");
+        assert_eq!(
+            terminate_count(&server).await,
+            1,
+            "command started mid-Execute must be terminated"
+        );
+    }
+}
+
+#[tokio::test]
+async fn large_non_ascii_powershell_script_refused_under_non_utf8_codepage() {
+    use crate::soap::namespaces::{ACTION_COMMAND, ACTION_CREATE};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(ACTION_CREATE))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<s:Envelope><s:Body><rsp:Shell><rsp:ShellId>SH-CP</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>",
+        ))
+        .mount(&server)
+        .await;
+
+    let config = WinrmConfig {
+        codepage: 1252,
+        ..basic_config(server.address().port())
+    };
+    let client = WinrmClient::new(config, test_creds()).unwrap();
+    let shell = client.open_shell("127.0.0.1").await.unwrap();
+
+    // Large non-ASCII script (> 8100 chars, contains '€') must be refused with Config.
+    let large_unicode = format!("# {}\nWrite-Output '€'", "x".repeat(20_000));
+    assert!(matches!(
+        client.run_powershell("127.0.0.1", &large_unicode).await,
+        Err(WinrmError::Config(_))
+    ));
+    assert!(matches!(
+        shell.run_powershell(&large_unicode).await,
+        Err(WinrmError::Config(_))
+    ));
+    assert!(matches!(
+        shell.stream_powershell(&large_unicode).await,
+        Err(WinrmError::Config(_))
+    ));
+
+    // Zero Command requests must have been sent.
+    let cmds = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| String::from_utf8_lossy(&r.body).contains(ACTION_COMMAND))
+        .count();
+    assert_eq!(cmds, 0);
 }

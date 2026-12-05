@@ -14,8 +14,9 @@
 //!
 //! - **Shell, command, and file transfer (`shell`, `command`, `transfer`)** --
 //!   persistent [`Shell`] lifecycle (Create, Execute, Receive, Send, Signal,
-//!   Disconnect, Reconnect, Delete), PowerShell `-EncodedCommand` encoding and
-//!   quoting, WQL enumeration, and base64-chunked file upload/download with
+//!   Disconnect, Reconnect, Delete), high-level [`CommandStream`] /
+//!   [`StreamEvent`] streaming, PowerShell `-EncodedCommand` / stdin execution
+//!   and quoting, WQL enumeration, and streaming file upload/download with
 //!   [`RemotePathPolicy`] enforcement.
 //!
 //! - **SOAP and CLIXML (`soap`, internal)** -- builds WS-Management XML
@@ -142,8 +143,9 @@
 //!   used for the `password` field of [`WinrmCredentials`] and for
 //!   [`WinrmConfig::proxy`].
 //! - [`CancellationToken`] from `tokio_util` — used as a parameter to
-//!   the `*_with_cancel` methods of [`WinrmClient`] so callers can
-//!   cooperatively cancel in-flight operations.
+//!   the `*_with_cancel` methods of [`WinrmClient`] and [`Shell`],
+//!   [`TransferOptions::cancel`], and [`CommandStream::with_cancel`] so callers
+//!   can cooperatively cancel in-flight operations.
 //!
 //! # Example
 //! ```no_run
@@ -219,7 +221,7 @@ pub use config::{
 pub use error::{CredSspError, NtlmError, OutputKind, SoapError, TransferError, WinrmError};
 pub use request::{OutgoingRequest, RequestKind};
 pub use secrecy::{ExposeSecret, SecretString};
-pub use shell::Shell;
+pub use shell::{CommandStream, Shell, StreamEvent};
 pub use soap::namespaces::RESOURCE_URI_PSRP;
 pub use tokio_util::sync::CancellationToken;
 // Re-export soap types that are part of the public API

@@ -43,7 +43,7 @@ see [Choosing a transport](#choosing-a-transport).
 - **PowerShell execution** -- scripts auto-encoded as UTF-16LE Base64 (`-EncodedCommand`)
 - **Raw command execution** -- `cmd.exe` command lines (the host runs every command through `cmd.exe /C`; arguments are not quoted)
 - **Full shell lifecycle** -- create, execute, receive, signal, delete
-- **Streaming output** -- `start_command` + `receive_next` for incremental polling
+- **Streaming output** -- `Shell::stream_command` / `Shell::stream_powershell` (`CommandStream` + `StreamEvent`) for incremental UTF-8 / CLIXML output, plus low-level `start_command` + `receive_next`
 - **File transfer** -- upload/download files via PowerShell base64 chunking
 - **WQL queries** -- `run_wql` runs a WMI query through WS-Enumeration and returns the items as XML
 - **Timeouts and cancellation** -- `*_with_timeout` variants bound a whole call, `*_with_cancel` variants stop it on a `CancellationToken`
@@ -322,15 +322,22 @@ let output = client.run_powershell("win-server", &script).await?;
 ### Streaming output
 
 ```rust
+use winrm_rs::StreamEvent;
+
 let shell = client.open_shell("win-server").await?;
-let cmd_id = shell.start_command("ping", &["-t", "10.0.0.1"]).await?;
-loop {
-    let chunk = shell.receive_next(&cmd_id).await?;
-    print!("{}", String::from_utf8_lossy(&chunk.stdout));
-    if chunk.done { break; }
+let mut stream = shell.stream_command("ping", &["-n", "4", "127.0.0.1"]).await?;
+while let Some(event) = stream.next().await? {
+    match event {
+        StreamEvent::Stdout(chunk) => print!("{chunk}"),
+        StreamEvent::Stderr(chunk) => eprint!("{chunk}"),
+        StreamEvent::Exited(code) => eprintln!("exited: {code:?}"),
+        _ => {}
+    }
 }
 shell.close().await?;
 ```
+
+`Shell::stream_powershell` works the same way (including streaming scripts larger than 8,100 characters over `stdin` and decoding PowerShell CLIXML on `stderr`). Attach per-stream `.with_timeout(...)`, `.with_cancel(...)`, or `.with_max_output_bytes(...)` before polling, or call `start_command` + `receive_next` directly for raw byte chunks.
 
 ### File transfer
 
@@ -442,7 +449,7 @@ the header of each file lists its own):
 |---|---|
 | [`basic`](examples/basic.rs) | one PowerShell script over HTTPS, an internal CA, or plain HTTP |
 | [`auth_methods`](examples/auth_methods.rs) | NTLM, Basic, Kerberos, Certificate and CredSSP; trusting a CA, a pinned certificate or the system store |
-| [`streaming`](examples/streaming.rs) | reading a command's output while it runs (`open_shell`, `start_command`, `receive_next`) |
+| [`streaming`](examples/streaming.rs) | reading a command's output while it runs (`open_shell`, `stream_command`, `StreamEvent`) |
 | [`file_transfer`](examples/file_transfer.rs) | upload, a check on the host with `quote_powershell_string`, download |
 | [`timeout_cancel`](examples/timeout_cancel.rs) | a total timeout, and cancellation on Ctrl+C, which also asks the host to end the command |
 

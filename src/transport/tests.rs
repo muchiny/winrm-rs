@@ -1430,7 +1430,7 @@ fn every_tls_config_uses_the_chosen_provider() {
             proxy::env_var,
         )
         .unwrap();
-        let o = &t.credssp_tls.as_ref().unwrap().outer;
+        let o = &t.credssp_tls().unwrap().outer;
         assert!(Arc::ptr_eq(o.crypto_provider(), &p));
         assert!(o.alpn_protocols.is_empty());
     }
@@ -1644,7 +1644,7 @@ async fn every_request_carries_the_same_session_id() {
     let env = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Header></s:Header><s:Body/></s:Envelope>"#;
     for _ in 0..2 {
         transport
-            .send_soap_with_retry(&server.address().ip().to_string(), env.to_string())
+            .send_soap_with_retry(&server.address().ip().to_string(), env.into())
             .await
             .unwrap();
     }
@@ -2827,7 +2827,7 @@ fn credssp_test_transport(port: u16) -> HttpTransport {
 #[cfg(feature = "credssp")]
 #[test]
 fn credssp_tls_is_built_for_credssp_only() {
-    assert!(credssp_test_transport(5986).credssp_tls.is_some());
+    assert!(credssp_test_transport(5986).credssp_tls().is_some());
     let ntlm = HttpTransport::new(
         WinrmConfig {
             auth_method: AuthMethod::Ntlm,
@@ -2838,7 +2838,7 @@ fn credssp_tls_is_built_for_credssp_only() {
         WinrmCredentials::new(USER, PASS, ""),
     )
     .unwrap();
-    assert!(ntlm.credssp_tls.is_none());
+    assert!(ntlm.credssp_tls().is_none());
 }
 
 /// A CredSSP request to a host that never answers the TLS handshake ends
@@ -3386,14 +3386,7 @@ async fn credssp_default_verifier_refuses_untrusted_listener() {
 #[test]
 fn credssp_tls_outer_offers_no_alpn() {
     let t = credssp_test_transport(5986);
-    assert!(
-        t.credssp_tls
-            .as_ref()
-            .unwrap()
-            .outer
-            .alpn_protocols
-            .is_empty()
-    );
+    assert!(t.credssp_tls().unwrap().outer.alpn_protocols.is_empty());
 }
 
 #[test]
@@ -3809,9 +3802,21 @@ async fn kerberos_without_the_feature_sends_nothing_in_any_mode() {
     }
 }
 
+fn kerberos_test_transport(port: u16, operation_timeout_secs: u64) -> HttpTransport {
+    let config = WinrmConfig {
+        auth_method: AuthMethod::Kerberos,
+        port: Some(port),
+        use_tls: false,
+        encryption: EncryptionMode::Never,
+        operation_timeout_secs,
+        ..Default::default()
+    };
+    HttpTransport::new(config, WinrmCredentials::new("user", "", "")).unwrap()
+}
+
 #[test]
 fn kerberos_spn_comes_from_the_endpoint_host() {
-    let transport = basic_transport(5985);
+    let transport = kerberos_test_transport(5985, 60);
     for (url, spn) in [
         ("http://dc.winrm.test:5985/wsman", "HTTP/dc.winrm.test"),
         (
@@ -3826,15 +3831,7 @@ fn kerberos_spn_comes_from_the_endpoint_host() {
 #[test]
 fn kerberos_kdc_timeout_is_the_request_budget() {
     for secs in [0, 5] {
-        let config = WinrmConfig {
-            auth_method: AuthMethod::Basic,
-            use_tls: false,
-            encryption: EncryptionMode::Never,
-            operation_timeout_secs: secs,
-            ..Default::default()
-        };
-        let transport =
-            HttpTransport::new(config, WinrmCredentials::new("admin", "pass", "")).unwrap();
+        let transport = kerberos_test_transport(5985, secs);
         let auth = transport
             .kerberos_auth("http://dc.winrm.test:5985/wsman")
             .unwrap();
@@ -3845,7 +3842,7 @@ fn kerberos_kdc_timeout_is_the_request_budget() {
 
 #[test]
 fn kerberos_spn_uses_the_parsed_endpoint_host() {
-    let transport = basic_transport(5985);
+    let transport = kerberos_test_transport(5985, 60);
     for (url, spn) in [
         (
             "http://bücher.example:5985/wsman",
@@ -3875,7 +3872,7 @@ fn kerberos_spn_uses_the_parsed_endpoint_host() {
 
 #[test]
 fn kerberos_spn_host_is_the_tls_server_name_host() {
-    let transport = basic_transport(5986);
+    let transport = kerberos_test_transport(5986, 60);
     for host in VALID_HOSTS {
         let url = endpoint_url(true, host, 5986);
         let parsed = url_host(&url).unwrap();
@@ -4075,7 +4072,7 @@ async fn slot_limits_are_32_per_host_8_cleanup_and_128_per_client() {
         (data.available_permits(), cleanup.available_permits()),
         (32, 8)
     );
-    assert_eq!(transport.all_slots.available_permits(), 128);
+    assert_eq!(transport.all_slots().available_permits(), 128);
 }
 
 #[tokio::test]
@@ -4103,7 +4100,7 @@ async fn cleanup_requests_do_not_wait_behind_data_exchanges() {
         .0
         .try_acquire_many_owned(32)
         .unwrap();
-    let _client_full = Arc::clone(&transport.all_slots)
+    let _client_full = Arc::clone(transport.all_slots())
         .try_acquire_many_owned(128)
         .unwrap();
     tokio::time::timeout(
@@ -4140,7 +4137,7 @@ async fn eight_cleanup_requests_to_one_host_proceed_at_once() {
     assert!(ninth.is_err(), "a 9th clean-up request did not wait");
     // The data slots of the host and the client are untouched.
     assert_eq!(transport.host_slots("a").0.available_permits(), 32);
-    assert_eq!(transport.all_slots.available_permits(), 128);
+    assert_eq!(transport.all_slots().available_permits(), 128);
     // A freed slot lets the next one in.
     held.pop();
     tokio::time::timeout(
@@ -4169,7 +4166,7 @@ async fn waiters_for_a_full_host_take_no_client_slot() {
         .collect();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
-        transport.all_slots.available_permits(),
+        transport.all_slots().available_permits(),
         128,
         "queued waiters hold client slots"
     );
@@ -4186,7 +4183,7 @@ async fn waiting_for_the_client_cap_respects_the_request_timeout() {
         ..Default::default()
     };
     let transport = HttpTransport::new(config, WinrmCredentials::new(USER, PASS, "")).unwrap();
-    let _full = Arc::clone(&transport.all_slots)
+    let _full = Arc::clone(transport.all_slots())
         .try_acquire_many_owned(128)
         .unwrap();
     let err = transport
@@ -4367,7 +4364,7 @@ async fn a_cancelled_wait_for_a_conn_slot_takes_no_slot() {
     assert!(waited.is_err(), "the wait should still be pending");
     drop(held);
     assert_eq!(transport.host_slots(&host).0.available_permits(), 32);
-    assert_eq!(transport.all_slots.available_permits(), 128);
+    assert_eq!(transport.all_slots().available_permits(), 128);
     // A slot can still be taken, and taking one costs exactly one permit
     // of each kind.
     let slot = tokio::time::timeout(
@@ -4378,10 +4375,10 @@ async fn a_cancelled_wait_for_a_conn_slot_takes_no_slot() {
     .expect("a slot is available after the cancelled wait")
     .unwrap();
     assert_eq!(transport.host_slots(&host).0.available_permits(), 31);
-    assert_eq!(transport.all_slots.available_permits(), 127);
+    assert_eq!(transport.all_slots().available_permits(), 127);
     drop(slot);
     assert_eq!(transport.host_slots(&host).0.available_permits(), 32);
-    assert_eq!(transport.all_slots.available_permits(), 128);
+    assert_eq!(transport.all_slots().available_permits(), 128);
 }
 
 /// The hook is consulted once the request holds its slot: a switch turned
@@ -4463,7 +4460,7 @@ async fn a_panicking_hook_releases_its_conn_slot() {
         MAX_CONNS_PER_HOST
     );
     assert_eq!(
-        transport.all_slots.available_permits(),
+        transport.all_slots().available_permits(),
         MAX_CONNS_IN_FLIGHT_TOTAL
     );
     assert_eq!(fake.handshakes(), 0);
@@ -6193,7 +6190,7 @@ async fn dedicated_client_never_opens_a_second_connection() {
     }
     for i in 0..20 {
         let reply = transport
-            .send_soap_with_retry("127.0.0.1", format!("<r{i}/>"))
+            .send_soap_with_retry("127.0.0.1", format!("<r{i}/>").into())
             .await
             .unwrap();
         assert_eq!(reply.len(), big.len(), "exchange {i}");
@@ -7639,4 +7636,29 @@ async fn shared_proxy_name_host_fails_before_conn_slot_and_before_send() {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
+}
+
+/// Basic auth rejects a colon in the username at client construction (RFC 7617
+/// section 2) because authenticators are pre-built once per transport, and a
+/// refused plain-HTTP build logs no cleartext warning.
+#[test]
+fn basic_auth_rejects_colon_in_username_at_construction() {
+    let (logs, _guard) = capture_logs();
+    let config = WinrmConfig {
+        auth_method: AuthMethod::Basic,
+        encryption: EncryptionMode::Never,
+        ..WinrmConfig::http()
+    };
+    let err = HttpTransport::new(config, WinrmCredentials::new("bad:user", "pass", ""))
+        .err()
+        .expect("colon in Basic username must fail construction");
+    assert!(
+        matches!(&err, WinrmError::Config(m) if m.contains("RFC 7617")),
+        "{err:?}"
+    );
+    let captured = logs.text();
+    assert!(
+        !captured.contains("cleartext"),
+        "refused build must not emit plain-HTTP warning: {captured}"
+    );
 }

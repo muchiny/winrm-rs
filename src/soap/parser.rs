@@ -226,6 +226,7 @@ pub(crate) fn is_timed_out_fault(err: &SoapError) -> bool {
 
 /// The `wsa:MessageID` of a request: the first one of its header, when it
 /// holds text alone and is not blank.
+#[cfg(any(test, feature = "__internal"))]
 pub(crate) fn message_id(request: &str) -> Option<String> {
     header_text(request, Tag::MessageId)
 }
@@ -236,19 +237,26 @@ pub(crate) fn relates_to(response: &str) -> Option<String> {
     header_text(response, Tag::RelatesTo)
 }
 
+/// Check that `response` carries a `RelatesTo` matching `expected_message_id`
+/// (compared without regard to ASCII case: Windows may change the UUID case).
+pub(crate) fn check_relates_to_id(expected_message_id: &str, response: &str) -> Result<(), String> {
+    match relates_to(response) {
+        Some(relates_to) if relates_to.eq_ignore_ascii_case(expected_message_id) => Ok(()),
+        Some(_) => Err("its RelatesTo names another request".into()),
+        None => Err("it carries no RelatesTo".into()),
+    }
+}
+
 /// Check that `response` answers `request`: the request must carry a
 /// `wsa:MessageID` and the response a `RelatesTo` with the same value
 /// (compared without regard to case: Windows may change the case of the
 /// UUID). Returns what is wrong otherwise.
+#[cfg(any(test, feature = "__internal"))]
 pub(crate) fn check_relates_to(request: &str, response: &str) -> Result<(), String> {
     let Some(message_id) = message_id(request) else {
         return Err("the request carries no MessageID".into());
     };
-    match relates_to(response) {
-        Some(relates_to) if relates_to.eq_ignore_ascii_case(&message_id) => Ok(()),
-        Some(_) => Err("its RelatesTo names another request".into()),
-        None => Err("it carries no RelatesTo".into()),
-    }
+    check_relates_to_id(&message_id, response)
 }
 
 /// `text` without the white space around it (Unicode's, a wider set than

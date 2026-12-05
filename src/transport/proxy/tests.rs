@@ -691,3 +691,33 @@ fn env_var_reads_nothing_in_a_unit_test_build() {
         assert_eq!(env_var(name), None, "{name}");
     }
 }
+
+#[test]
+fn bounded_proxy_caches_evict_oldest_entries_at_cap() {
+    let mut set = BoundedStringSet::new(2);
+    assert!(set.insert("a".into()));
+    assert!(!set.insert("a".into()));
+    assert!(set.insert("b".into()));
+    assert_eq!(set.len(), 2);
+    // Inserting "c" evicts "a", so "a" is treated as new again while "b" stays.
+    assert!(set.insert("c".into()));
+    assert_eq!(set.len(), 2);
+    assert!(!set.insert("b".into()));
+    assert!(set.insert("a".into()));
+    assert_eq!(set.len(), 2);
+
+    let mut map = BoundedStringMap::new(2);
+    map.insert("h1".into(), true);
+    map.insert("h2".into(), false);
+    // Updating an existing key does not grow or evict.
+    map.insert("h1".into(), false);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.get("h1"), Some(false));
+    assert_eq!(map.get("h2"), Some(false));
+    // Inserting a third key evicts the oldest ("h1").
+    map.insert("h3".into(), true);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.get("h1"), None);
+    assert_eq!(map.get("h2"), Some(false));
+    assert_eq!(map.get("h3"), Some(true));
+}

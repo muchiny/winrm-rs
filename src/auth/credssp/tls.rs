@@ -28,6 +28,13 @@ fn apply_debug_key_log(cfg: &mut rustls::ClientConfig) {
 #[cfg(not(all(debug_assertions, feature = "__internal")))]
 fn apply_debug_key_log(_cfg: &mut rustls::ClientConfig) {}
 
+/// Largest plaintext message accepted from the inner CredSSP TLS channel.
+///
+/// The inner channel carries only `TSRequest` messages (an NTLM challenge or
+/// the final SPNEGO `mechListMIC` + `pubKeyAuth`); bounding the read prevents
+/// unbounded heap growth from a peer packing oversized records into one round.
+pub(super) const MAX_INNER_TLS_PLAINTEXT: usize = 256 * 1024;
+
 /// In-memory TLS 1.2 client built on OpenSSL — used for the **inner**
 /// CredSSP channel. We tried rustls first but Microsoft's CredSSP server
 /// quietly drops the context after Type3+pubKeyAuth, suggesting some
@@ -124,13 +131,27 @@ impl OpenSslMemTls {
     }
 
     pub(super) fn read_plaintext(&mut self) -> Result<Vec<u8>, WinrmError> {
+        self.read_plaintext_capped(MAX_INNER_TLS_PLAINTEXT)
+    }
+
+    pub(super) fn read_plaintext_capped(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, WinrmError> {
         use openssl::ssl::ErrorCode;
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             match self.ssl.ssl_read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => out.extend(buf.iter().take(n)),
+                Ok(n) => {
+                    if out.len().saturating_add(n) > max_bytes {
+                        return Err(WinrmError::Protocol(format!(
+                            "CredSSP inner TLS plaintext exceeds {max_bytes} bytes"
+                        )));
+                    }
+                    out.extend(buf.iter().take(n));
+                }
                 Err(e) if e.code() == ErrorCode::WANT_READ || e.code() == ErrorCode::WANT_WRITE => {
                     break;
                 }
@@ -185,12 +206,22 @@ impl CredSspTls {
     }
 }
 
-/// The OpenSSL context of the inner TLS leg: no verification, TLS 1.2 only.
-fn inner_openssl_connector() -> Result<openssl::ssl::SslConnector, WinrmError> {
-    use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+/// Build the configured OpenSSL connector builder for the inner TLS 1.2 leg
+/// (exposed to unit tests so TLS options can be inspected before `.build()`).
+fn inner_openssl_connector_builder() -> Result<openssl::ssl::SslConnectorBuilder, WinrmError> {
+    use openssl::ssl::{SslConnector, SslMethod, SslOptions, SslVerifyMode};
 
     let mut builder = SslConnector::builder(SslMethod::tls_client())
         .map_err(|e| WinrmError::Config(format!("CredSSP inner TLS: SslConnector: {e}")))?;
+    // Disable TLS compression (CRIME) and renegotiation on the inner TLS 1.2 leg.
+    // Looked up by name via bitflags because `openssl` gates these constants by
+    // backend version (LibreSSL and OpenSSL < 1.1.0h omit `NO_RENEGOTIATION`;
+    // BoringSSL and AWS-LC omit `NO_COMPRESSION`).
+    let hardening_opts = SslOptions::from_name("NO_COMPRESSION")
+        .into_iter()
+        .chain(SslOptions::from_name("NO_RENEGOTIATION"))
+        .fold(SslOptions::empty(), |acc, opt| acc | opt);
+    builder.set_options(hardening_opts);
     // SslVerifyMode::NONE is intentional (MS-CSSP 1.3: the server is
     // anonymous at this point, and Windows presents a self-signed
     // certificate on this inner channel).
@@ -210,7 +241,12 @@ fn inner_openssl_connector() -> Result<openssl::ssl::SslConnector, WinrmError> {
     builder
         .set_max_proto_version(Some(openssl::ssl::SslVersion::TLS1_2))
         .map_err(|e| WinrmError::Config(format!("CredSSP inner TLS: max ver: {e}")))?;
-    Ok(builder.build())
+    Ok(builder)
+}
+
+/// The OpenSSL context of the inner TLS leg: no verification, TLS 1.2 only.
+fn inner_openssl_connector() -> Result<openssl::ssl::SslConnector, WinrmError> {
+    Ok(inner_openssl_connector_builder()?.build())
 }
 
 /// One inner TLS session over a fresh in-memory BIO, from the cached context.

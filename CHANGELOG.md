@@ -72,6 +72,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   drained.
 - `examples/streaming.rs` now demonstrates `Shell::stream_command` and
   `StreamEvent` instead of manual `receive_next` polling.
+- **Internal transport modularisation & security hardening**:
+  - Split `src/transport.rs` into cohesive submodules (`host`, `pool`,
+    `proxy`, `retry`, `routing`), introduced a typed `SoapRequest` boundary
+    (inline `wsmv:SessionId` injection at construction, avoiding per-request
+    `Action`/`MessageID` re-parsing), and pre-built per-client authenticators
+    once at construction instead of cloning passwords per request.
+  - `BasicAuth` now rejects usernames containing `:` (RFC 7617 §2) at client
+    construction and builds the `Authorization: Basic` header directly inside
+    exact-sized `Zeroizing<String>` buffers.
+  - Zeroized the temporary scheme-prefixed URL in `parse_proxy_url`, bounded
+    the per-client `proxy_warned` and Kerberos `proxy_probes` caches (256
+    entries FIFO), explicitly set `NO_COMPRESSION | NO_RENEGOTIATION` and a
+    256 KiB plaintext cap on the inner CredSSP OpenSSL TLS 1.2 channel,
+    switched NTLM Type 3 flags to an explicit allow-list (`0xe28b_8235`),
+    required `NEGOTIATE_KEY_EXCH` unconditionally in `check_challenge`,
+    guarded the server RC4 keystream reset in `verify_mech_list_mic` on
+    `server_seq_num == Some(0)`, and enforced `FLAG_SEALED` /
+    `!FLAG_SENT_BY_ACCEPTOR` on the Windows SSPI branch of Kerberos
+    `windows_layout`.
 
 ## [3.1.0] - 2026-12-03
 

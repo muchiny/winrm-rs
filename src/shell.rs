@@ -674,11 +674,12 @@ impl<'a> Shell<'a> {
         // let's be correct and use the shell's URI anyway by calling the
         // low-level builder directly.
         let endpoint = self.client.endpoint(&self.host);
+        let target = soap::SoapEndpoint::with_session(&endpoint, self.client.session_id());
         let config = self.client.config();
         let envelope = if self.is_psrp() && (command_id.is_empty() || command_id == self.shell_id) {
             // PSRP without a command: no CommandId on the stream.
             soap::send_psrp_request(
-                &endpoint,
+                target,
                 &self.shell_id,
                 data,
                 config.operation_timeout_secs,
@@ -723,10 +724,11 @@ impl<'a> Shell<'a> {
     /// among them the fault of a server that no longer knows the command.
     pub async fn signal_ctrl_c(&self, command_id: &str) -> Result<(), WinrmError> {
         let endpoint = self.client.endpoint(&self.host);
+        let target = soap::SoapEndpoint::with_session(&endpoint, self.client.session_id());
         let config = self.client.config();
         let envelope = if self.is_psrp() {
             soap::signal_psrp_ctrl_c_request(
-                &endpoint,
+                target,
                 &self.shell_id,
                 command_id,
                 &self.resource_uri,
@@ -735,7 +737,7 @@ impl<'a> Shell<'a> {
             )
         } else {
             soap::signal_ctrl_c_request_with_uri(
-                &endpoint,
+                target,
                 &self.shell_id,
                 command_id,
                 &self.resource_uri,
@@ -767,9 +769,10 @@ impl<'a> Shell<'a> {
         crate::client::validate_command_args(command, args)?;
         soap::validate_xml_1_0_text("command_id", command_id)?;
         let endpoint = self.client.endpoint(&self.host);
+        let target = soap::SoapEndpoint::with_session(&endpoint, self.client.session_id());
         let config = self.client.config();
         let envelope = soap::execute_command_with_id_request(
-            &endpoint,
+            target,
             &self.shell_id,
             command,
             args,
@@ -815,9 +818,10 @@ impl<'a> Shell<'a> {
     pub async fn start_command(&self, command: &str, args: &[&str]) -> Result<String, WinrmError> {
         crate::client::validate_command_args(command, args)?;
         let endpoint = self.client.endpoint(&self.host);
+        let target = soap::SoapEndpoint::with_session(&endpoint, self.client.session_id());
         let config = self.client.config();
         let envelope = soap::execute_command_request_with_uri(
-            &endpoint,
+            target,
             &self.shell_id,
             command,
             args,
@@ -885,6 +889,7 @@ impl<'a> Shell<'a> {
     /// handling PSRP shells and turning `w:TimedOut` faults into empty polls.
     pub(super) async fn receive_raw(&self, command_id: &str) -> Result<ReceiveOutput, WinrmError> {
         let endpoint = self.client.endpoint(&self.host);
+        let target = soap::SoapEndpoint::with_session(&endpoint, self.client.session_id());
         let config = self.client.config();
         let envelope = if self.is_psrp() {
             // PSRP: stdout only, optional CommandId.
@@ -894,7 +899,7 @@ impl<'a> Shell<'a> {
                 Some(command_id)
             };
             soap::receive_psrp_request(
-                &endpoint,
+                target,
                 &self.shell_id,
                 cid,
                 config.operation_timeout_secs,
@@ -903,7 +908,7 @@ impl<'a> Shell<'a> {
             )
         } else {
             soap::receive_output_request_with_uri(
-                &endpoint,
+                target,
                 &self.shell_id,
                 command_id,
                 config.operation_timeout_secs,
@@ -968,9 +973,10 @@ impl<'a> Shell<'a> {
     pub async fn disconnect(mut self) -> Result<String, WinrmError> {
         self.closed = true;
         let endpoint = self.client.endpoint(&self.host);
+        let target = soap::SoapEndpoint::with_session(&endpoint, self.client.session_id());
         let config = self.client.config();
         let envelope = soap::disconnect_shell_request_with_uri(
-            &endpoint,
+            target,
             &self.shell_id,
             config.operation_timeout_secs,
             config.max_envelope_size,

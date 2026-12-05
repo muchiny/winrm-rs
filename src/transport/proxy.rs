@@ -11,7 +11,9 @@
 // The operating system's proxy settings are never read: the `reqwest` client
 // is built with `no_proxy()` and then given the proxies of this route only.
 
-use std::collections::HashSet;
+#[cfg(any(feature = "kerberos", test))]
+use std::collections::HashMap;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
@@ -430,6 +432,94 @@ pub(crate) fn proxy_supports_session_auth(headers: &reqwest::header::HeaderMap) 
         })
 }
 
+/// Maximum entries retained per client in [`BoundedStringSet`] (`proxy_warned`)
+/// and [`BoundedStringMap`] (`proxy_probes`) so talking to many distinct hosts
+/// cannot grow client memory without bound.
+pub(crate) const MAX_PROXY_CACHE_ENTRIES: usize = 256;
+
+/// Bounded FIFO set of endpoint keys; evicts the oldest entry when full.
+pub(crate) struct BoundedStringSet {
+    entries: HashSet<String>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedStringSet {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            entries: HashSet::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    /// Insert `key`, returning `true` when it was not already present.
+    pub(crate) fn insert(&mut self, key: String) -> bool {
+        if self.entries.contains(&key) {
+            return false;
+        }
+        while self.entries.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Bounded FIFO map of endpoint keys; evicts the oldest entry when full.
+#[cfg(any(feature = "kerberos", test))]
+pub(crate) struct BoundedStringMap<V> {
+    entries: HashMap<String, V>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+#[cfg(any(feature = "kerberos", test))]
+impl<V: Copy> BoundedStringMap<V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<V> {
+        self.entries.get(key).copied()
+    }
+
+    pub(crate) fn insert(&mut self, key: String, value: V) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// The check of [`crate::ProxySessionAuth`] for one endpoint reached through
 /// a forwarding proxy: built by the transport for each authentication, and
 /// given whether the proxy announced session-based authentication.
@@ -441,8 +531,9 @@ pub(crate) struct ProxyGate {
     pub(super) proxy: String,
     /// The endpoint URL: the WARN is logged once per endpoint.
     pub(super) key: String,
-    /// The endpoints already warned about, shared by every gate of a client.
-    pub(super) warned: Arc<Mutex<HashSet<String>>>,
+    /// The endpoints already warned about, shared by every gate of a client
+    /// and bounded to [`MAX_PROXY_CACHE_ENTRIES`].
+    pub(super) warned: Arc<Mutex<BoundedStringSet>>,
 }
 
 impl ProxyGate {
@@ -515,23 +606,24 @@ impl ProxyGate {
 /// `hyper-util` would use it as a proxy and [`parse_proxy_url`] accepts it.
 /// Otherwise `None`, with a WARN for a non-empty value.
 fn usable(name: &str, raw: &str) -> Option<Zeroizing<String>> {
-    let hyper_util_uses = Matcher::builder()
-        .all(raw)
-        .build()
-        .intercept(&http::Uri::from_static("http://probe.invalid/"))
-        .is_some();
-    match parse_proxy_url(raw) {
-        Ok(url) if hyper_util_uses => Some(Zeroizing::new(String::from(url))),
-        _ => {
-            if !raw.is_empty() {
-                tracing::warn!(
-                    value = %quote_server_text(&redact_userinfo(raw), 64),
-                    "ignoring {name}: not a usable proxy URL"
-                );
-            }
-            None
+    if let Ok(url) = parse_proxy_url(raw) {
+        let normalized = Zeroizing::new(String::from(url));
+        let hyper_util_uses = Matcher::builder()
+            .all(raw)
+            .build()
+            .intercept(&http::Uri::from_static("http://probe.invalid/"))
+            .is_some();
+        if hyper_util_uses {
+            return Some(normalized);
         }
     }
+    if !raw.is_empty() {
+        tracing::warn!(
+            value = %quote_server_text(&redact_userinfo(raw), 64),
+            "ignoring {name}: not a usable proxy URL"
+        );
+    }
+    None
 }
 
 /// The schemes `hyper-util` 0.1 accepts for a proxy URL: any other scheme
@@ -561,30 +653,45 @@ pub(crate) fn parse_proxy_url(raw: &str) -> Result<reqwest::Url, WinrmError> {
             excerpt_chars(&redact_userinfo(raw), 64)
         ))
     };
+    let wipe_invalid = |url: reqwest::Url| {
+        drop(Zeroizing::new(String::from(url)));
+        invalid()
+    };
     let scheme_less = !raw.contains("://");
     let parsed = if scheme_less {
-        reqwest::Url::parse(&format!("http://{raw}"))
+        const HTTP_SCHEME: &str = "http://";
+        // Pre-allocate exact capacity inside `Zeroizing` so scheme-prefixing
+        // `raw` (which may carry proxy credentials) never reallocates unwiped.
+        let mut with_scheme = Zeroizing::new(String::with_capacity(
+            HTTP_SCHEME.len().saturating_add(raw.len()),
+        ));
+        with_scheme.push_str(HTTP_SCHEME);
+        with_scheme.push_str(raw);
+        reqwest::Url::parse(&with_scheme)
     } else {
         reqwest::Url::parse(raw)
     };
     let mut url = parsed.map_err(|_| invalid())?;
     if !PROXY_SCHEMES.contains(&url.scheme()) {
-        return Err(invalid());
+        return Err(wipe_invalid(url));
     }
-    let host = url
-        .host_str()
-        .filter(|host| !host.is_empty())
-        .ok_or_else(invalid)?;
-    if scheme_less
-        && PROXY_SCHEMES
-            .iter()
-            .any(|scheme| host.eq_ignore_ascii_case(scheme))
+    let invalid_scheme_less = match url.host_str().filter(|host| !host.is_empty()) {
+        None => return Err(wipe_invalid(url)),
+        Some(host) => {
+            scheme_less
+                && PROXY_SCHEMES
+                    .iter()
+                    .any(|scheme| host.eq_ignore_ascii_case(scheme))
+        }
+    };
+    if invalid_scheme_less {
+        return Err(wipe_invalid(url));
+    }
+    if url.scheme().starts_with("socks")
+        && url.port().is_none()
+        && url.set_port(Some(DEFAULT_SOCKS_PORT)).is_err()
     {
-        return Err(invalid());
-    }
-    if url.scheme().starts_with("socks") && url.port().is_none() {
-        url.set_port(Some(DEFAULT_SOCKS_PORT))
-            .map_err(|()| invalid())?;
+        return Err(wipe_invalid(url));
     }
     Ok(url)
 }

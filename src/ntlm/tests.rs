@@ -19,6 +19,30 @@ fn sign_mech_list_mic_after_seal_does_not_reset_keystream() {
 }
 
 #[test]
+fn verify_mech_list_mic_after_unseal_does_not_reset_keystream() {
+    let key = [0x42; 16];
+    let mut client = SealingSession::boxed_from_auth(&key);
+    let mut server = SealingSession::server_side(&key);
+
+    // Advance seq to 1 on both sides with a regular sealed message.
+    let first = server.seal(b"A").unwrap();
+    assert_eq!(client.unseal(&first).unwrap(), b"A");
+
+    // Sign and verify a MIC at seq 1: neither side may reset its RC4 handle.
+    let mic = server.sign_mech_list_mic(b"mechs").unwrap();
+    client.verify_mech_list_mic(b"mechs", &mic).unwrap();
+
+    // A subsequent sealed message at seq 2 must continue along the same
+    // keystream without rewinding to offset 0.
+    let second = server.seal(b"B").unwrap();
+    assert_eq!(
+        client.unseal(&second).unwrap(),
+        b"B",
+        "verify_mech_list_mic after seq 0 must not rewind the server RC4 keystream"
+    );
+}
+
+#[test]
 fn sign_mech_list_mic_first_still_resets() {
     let key = [0x42; 16];
     let mut client = SealingSession::boxed_from_auth(&key);

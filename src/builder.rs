@@ -627,6 +627,7 @@ impl WinrmClientBuilder<Ready> {
     /// anything is sent, an option the HTTP client does not take (a
     /// `user_agent` with a line break) included:
     ///
+    /// - `AuthMethod::Basic` with a `:` in `username` (RFC 7617 section 2);
     /// - `AuthMethod::Basic` over plain HTTP, unless `encryption` is
     ///   `EncryptionMode::Never`;
     /// - `AuthMethod::Basic` over HTTPS with `accept_invalid_certs = true`;

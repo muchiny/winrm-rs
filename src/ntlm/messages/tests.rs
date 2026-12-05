@@ -1105,7 +1105,7 @@ fn credssp_type3_flags_are_the_challenge_flags_plus_the_required_ones() {
         let flags = u32::from_le_bytes(msg[60..64].try_into().unwrap());
         assert_eq!(
             flags,
-            (server_flags & !TYPE3_NEVER_ECHO) | required,
+            (server_flags & TYPE3_ALLOWED_FLAGS) | required,
             "challenge flags {server_flags:#010x}"
         );
     }
@@ -1520,7 +1520,7 @@ fn refusal(ch: &ChallengeMessage, sealing: bool) -> String {
 }
 
 #[test]
-fn type2_missing_ntlm_ess_128_or_unicode_is_refused() {
+fn type2_missing_ntlm_ess_128_unicode_or_key_exch_is_refused() {
     assert!(check_challenge(&challenge_with(nb_ti()), false).is_ok());
     assert!(check_challenge(&challenge_with(nb_ti()), true).is_ok());
     for (bit, name) in [
@@ -1531,6 +1531,7 @@ fn type2_missing_ntlm_ess_128_or_unicode_is_refused() {
             "NEGOTIATE_EXTENDED_SESSIONSECURITY",
         ),
         (NEGOTIATE_128, "NEGOTIATE_128"),
+        (NEGOTIATE_KEY_EXCH, "NEGOTIATE_KEY_EXCH"),
     ] {
         let mut ch = challenge_with(nb_ti());
         ch.negotiate_flags &= !bit;
@@ -1577,11 +1578,10 @@ fn type2_target_info_out_of_bounds_is_refused() {
 }
 
 #[test]
-fn sealing_type2_without_sign_seal_key_exch_is_refused() {
+fn sealing_type2_without_sign_or_seal_is_refused() {
     for (bit, name) in [
         (NEGOTIATE_SIGN, "NEGOTIATE_SIGN"),
         (NEGOTIATE_SEAL, "NEGOTIATE_SEAL"),
-        (NEGOTIATE_KEY_EXCH, "NEGOTIATE_KEY_EXCH"),
     ] {
         let mut ch = challenge_with(nb_ti());
         ch.negotiate_flags &= !bit;
@@ -1613,15 +1613,24 @@ fn sealing_type2_without_nb_names_is_refused() {
 }
 
 #[test]
-fn type3_never_echoes_lm_key_identify_datagram_anonymous() {
+fn type3_echoes_only_allow_listed_flags() {
     let mut ch = challenge_with(nb_ti());
-    // The six flags by their values in MS-NLMP 2.2.2.5, not by the constant
-    // under test: DATAGRAM 0x40, LM_KEY 0x80, ANONYMOUS 0x800,
-    // OEM_DOMAIN_SUPPLIED 0x1000, OEM_WORKSTATION_SUPPLIED 0x2000 and
-    // IDENTIFY 0x0010_0000. A flag missing from `TYPE3_NEVER_ECHO` would be
-    // echoed below.
-    ch.negotiate_flags |= 0x0010_38c0;
-    assert_eq!(TYPE3_NEVER_ECHO, 0x0010_38c0);
+    // Set every disallowed bit — the six dangerous flags (DATAGRAM, LM_KEY,
+    // ANONYMOUS, OEM_DOMAIN_SUPPLIED, OEM_WORKSTATION_SUPPLIED, IDENTIFY),
+    // NEGOTIATE_OEM (0x2), LOCAL_CALL (0x4000), and all reserved bits.
+    let disallowed = !TYPE3_ALLOWED_FLAGS;
+    assert_eq!(TYPE3_ALLOWED_FLAGS, 0xe28b_8235);
+    assert_eq!(
+        disallowed
+            & (NEGOTIATE_DATAGRAM
+                | NEGOTIATE_LM_KEY
+                | NEGOTIATE_ANONYMOUS
+                | NEGOTIATE_OEM_DOMAIN_SUPPLIED
+                | NEGOTIATE_OEM_WORKSTATION_SUPPLIED
+                | NEGOTIATE_IDENTIFY),
+        0x0010_38c0
+    );
+    ch.negotiate_flags |= disallowed;
     let type3_flags = |type3: &[u8]| u32::from_le_bytes(type3[60..64].try_into().unwrap());
     let (http, _) = create_authenticate_message_http(
         &ch,
@@ -1641,6 +1650,7 @@ fn type3_never_echoes_lm_key_identify_datagram_anonymous() {
         "{:#010x}",
         type3_flags(&http)
     );
+    assert_eq!(type3_flags(&http) & !TYPE3_ALLOWED_FLAGS, 0);
     #[cfg(feature = "credssp")]
     {
         let (credssp, _) = create_authenticate_message_credssp(
@@ -1653,22 +1663,23 @@ fn type3_never_echoes_lm_key_identify_datagram_anonymous() {
             &[0u8; 32],
         )
         .unwrap();
-        // The whole word: the six flags are gone, and SIGN, SEAL and VERSION,
-        // which the challenge had, are still there.
         assert_eq!(
             type3_flags(&credssp),
             TEST_FLAGS,
             "{:#010x}",
             type3_flags(&credssp)
         );
+        assert_eq!(type3_flags(&credssp) & !TYPE3_ALLOWED_FLAGS, 0);
     }
 }
 
 #[test]
 fn windows_2025_type2_gives_unchanged_type3_flags() {
-    // 0xe28a8235 maps to 0xe28a8235 (no masked bit set).
-    assert_eq!(
-        (0xe28a_8235u32 & !TYPE3_NEVER_ECHO) | NEGOTIATE_KEY_EXCH | NEGOTIATE_VERSION,
-        0xe28a_8235
-    );
+    // Workgroup (0xe28a8235) and AD domain (0xe2898235) flags pass through unchanged.
+    for flags in [0xe28a_8235u32, 0xe289_8235u32] {
+        assert_eq!(
+            (flags & TYPE3_ALLOWED_FLAGS) | NEGOTIATE_KEY_EXCH | NEGOTIATE_VERSION,
+            flags
+        );
+    }
 }

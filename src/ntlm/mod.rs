@@ -343,15 +343,15 @@ impl SealingSession {
     }
 
     /// Verify the server's SPNEGO `mechListMIC` over `mech_type_list`, then
-    /// re-initialise the server RC4 sealing handle.
+    /// re-initialise the server RC4 sealing handle when this was the first
+    /// server operation (`server_seq_num == Some(0)`).
     ///
     /// Accept-direction twin of [`Self::sign_mech_list_mic`]: the server
     /// signs with its seq 0 and resets its sealing state, so its next sealed
     /// message (the CredSSP pubKeyAuth echo) is at seq 1, keystream offset 0.
-    ///
-    /// Unlike [`Self::sign_mech_list_mic`], which resets the client keystream
-    /// only when it is the first client operation, this always resets the
-    /// server keystream after a valid MIC.
+    /// Guarding the reset on `server_seq_num == Some(0)` matches
+    /// [`Self::sign_mech_list_mic`] and ensures a later call can never rewind
+    /// the server RC4 keystream over already-decrypted bytes.
     ///
     /// # Errors
     ///
@@ -377,6 +377,7 @@ impl SealingSession {
             if sig_seq != seq {
                 return Err(bad_signature("mechListMIC sequence number mismatch"));
             }
+            let first = seq == 0;
 
             // Expected checksum: RC4(server handle, HMAC_MD5(server sign key,
             // seq || data)[0..8]). RC4 is symmetric, so encrypting our expected
@@ -391,7 +392,9 @@ impl SealingSession {
             }
 
             s.server_seq_num = seq.checked_add(1);
-            s.server_seal_handle.reinit(&s.server_seal_key);
+            if first {
+                s.server_seal_handle.reinit(&s.server_seal_key);
+            }
             Ok(())
         })
     }

@@ -22,8 +22,8 @@ use crate::error::{NtlmError, SoapError, WinrmError};
 
 pub use crate::ntlm::messages::ChallengeMessage;
 
-/// Type 2 flag bits a Type 3 never repeats.
-pub const TYPE3_NEVER_ECHO: u32 = crate::ntlm::crypto::TYPE3_NEVER_ECHO;
+/// Explicit allow-list of Type 2 flag bits a Type 3 may echo.
+pub const TYPE3_ALLOWED_FLAGS: u32 = crate::ntlm::crypto::TYPE3_ALLOWED_FLAGS;
 
 /// Parse a raw NTLM Type 2 (Challenge) message.
 pub fn parse_challenge(data: &[u8]) -> Result<ChallengeMessage, NtlmError> {
@@ -359,7 +359,7 @@ pub fn xml_escape(s: &str) -> String {
 }
 
 pub fn create_shell_request(endpoint: &str, config: &crate::config::WinrmConfig) -> String {
-    crate::soap::envelope::create_shell_request(endpoint, config)
+    crate::soap::envelope::create_shell_request(endpoint, config).into_body()
 }
 
 pub fn execute_command_request(
@@ -378,6 +378,7 @@ pub fn execute_command_request(
         timeout_secs,
         max_envelope_size,
     )
+    .into_body()
 }
 
 pub fn receive_output_request(
@@ -394,6 +395,7 @@ pub fn receive_output_request(
         timeout_secs,
         max_envelope_size,
     )
+    .into_body()
 }
 
 pub fn signal_terminate_request(
@@ -410,6 +412,7 @@ pub fn signal_terminate_request(
         timeout_secs,
         max_envelope_size,
     )
+    .into_body()
 }
 
 /// Delete carries the shell's own `ResourceURI` since 1.2.1 — a caller-supplied
@@ -428,6 +431,7 @@ pub fn delete_shell_request(
         timeout_secs,
         max_envelope_size,
     )
+    .into_body()
 }
 
 pub fn create_psrp_shell_request(
@@ -444,6 +448,7 @@ pub fn create_psrp_shell_request(
         ps_resource_uri,
         shell_id,
     )
+    .into_body()
 }
 
 #[expect(clippy::too_many_arguments, reason = "mirrors the wrapped builder")]
@@ -467,6 +472,7 @@ pub fn execute_command_with_id_request(
         max_envelope_size,
         resource_uri,
     )
+    .into_body()
 }
 
 pub fn receive_psrp_request(
@@ -485,6 +491,7 @@ pub fn receive_psrp_request(
         max_envelope_size,
         resource_uri,
     )
+    .into_body()
 }
 
 pub fn send_psrp_request(
@@ -503,6 +510,7 @@ pub fn send_psrp_request(
         max_envelope_size,
         resource_uri,
     )
+    .into_body()
 }
 
 pub fn signal_psrp_ctrl_c_request(
@@ -521,6 +529,7 @@ pub fn signal_psrp_ctrl_c_request(
         timeout_secs,
         max_envelope_size,
     )
+    .into_body()
 }
 
 /// Send carries the shell's own `ResourceURI`, like Delete: a caller-supplied
@@ -546,6 +555,7 @@ pub fn send_input_request(
         max_envelope_size,
         resource_uri,
     )
+    .into_body()
 }
 
 pub fn enumerate_wql_request(
@@ -562,6 +572,7 @@ pub fn enumerate_wql_request(
         timeout_secs,
         max_envelope_size,
     )
+    .into_body()
 }
 
 pub fn pull_request(
@@ -576,6 +587,7 @@ pub fn pull_request(
         timeout_secs,
         max_envelope_size,
     )
+    .into_body()
 }
 
 // ---------------------------------------------------------------------------

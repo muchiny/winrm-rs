@@ -407,15 +407,20 @@ async fn several_seen_certificates_do_not_stop_ntlm_over_plain_http() {
         password: Zeroizing::new(crate::test_ntlm_server::PASS.into()),
         domain: String::new(),
         max_response_bytes: 1 << 20,
-        proxy_gate: None,
         workstation: None,
     };
     let seen = crate::tls::CertHandle::with(crate::tls::Captured::Several);
     let http = crate::transport::test_http_client();
 
-    auth.authenticate(&http, Some(&seen), None, &format!("{}/wsman", server.uri()))
-        .await
-        .unwrap();
+    auth.authenticate(
+        &http,
+        Some(&seen),
+        None,
+        None,
+        &format!("{}/wsman", server.uri()),
+    )
+    .await
+    .unwrap();
     assert_eq!(fake.handshakes(), 1);
 }
 
@@ -434,7 +439,6 @@ fn a_certificate_without_a_binding_hash_stops_the_handshake_over_tls() {
         password: Zeroizing::new(crate::test_ntlm_server::PASS.into()),
         domain: String::new(),
         max_response_bytes: 1 << 20,
-        proxy_gate: None,
         workstation: None,
     };
     let ed25519 = CertificateDer::from_pem_slice(crate::test_pki::CBT_ED25519_PEM.as_bytes())
@@ -508,7 +512,6 @@ fn answer_challenge_embeds_normalized_target_name_spn() {
         password: Zeroizing::new(crate::test_ntlm_server::PASS.into()),
         domain: String::new(),
         max_response_bytes: 1 << 20,
-        proxy_gate: None,
         workstation: None,
     };
     let challenge = crate::test_ntlm_server::challenge_header();

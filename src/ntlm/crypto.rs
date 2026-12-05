@@ -18,29 +18,48 @@ pub(crate) const REQUEST_TARGET: u32 = 0x0000_0004;
 pub(crate) const NEGOTIATE_SIGN: u32 = 0x0000_0010;
 pub(crate) const NEGOTIATE_SEAL: u32 = 0x0000_0020;
 pub(crate) const NEGOTIATE_DATAGRAM: u32 = 0x0000_0040;
+#[cfg(test)]
 pub(crate) const NEGOTIATE_LM_KEY: u32 = 0x0000_0080;
 pub(crate) const NEGOTIATE_NTLM: u32 = 0x0000_0200;
 pub(crate) const NEGOTIATE_ANONYMOUS: u32 = 0x0000_0800;
+#[cfg(test)]
 pub(crate) const NEGOTIATE_OEM_DOMAIN_SUPPLIED: u32 = 0x0000_1000;
+#[cfg(test)]
 pub(crate) const NEGOTIATE_OEM_WORKSTATION_SUPPLIED: u32 = 0x0000_2000;
 pub(crate) const NEGOTIATE_ALWAYS_SIGN: u32 = 0x0000_8000;
+pub(crate) const TARGET_TYPE_DOMAIN: u32 = 0x0001_0000;
+pub(crate) const TARGET_TYPE_SERVER: u32 = 0x0002_0000;
 pub(crate) const NEGOTIATE_EXTENDED_SESSIONSECURITY: u32 = 0x0008_0000;
+#[cfg(test)]
 pub(crate) const NEGOTIATE_IDENTIFY: u32 = 0x0010_0000;
+pub(crate) const NEGOTIATE_TARGET_INFO: u32 = 0x0080_0000;
 pub(crate) const NEGOTIATE_VERSION: u32 = 0x0200_0000;
 pub(crate) const NEGOTIATE_128: u32 = 0x2000_0000;
 pub(crate) const NEGOTIATE_KEY_EXCH: u32 = 0x4000_0000;
 pub(crate) const NEGOTIATE_56: u32 = 0x8000_0000;
 
-/// Flag bits of a Type 2 that the Type 3 never repeats: they describe the
-/// server's side of the exchange (datagram mode, the LM key, an anonymous
-/// context, the OEM name hints, identify-level) and none applies to this
-/// client's NTLMv2 authentication.
-pub(crate) const TYPE3_NEVER_ECHO: u32 = NEGOTIATE_DATAGRAM
-    | NEGOTIATE_LM_KEY
-    | NEGOTIATE_ANONYMOUS
-    | NEGOTIATE_OEM_DOMAIN_SUPPLIED
-    | NEGOTIATE_OEM_WORKSTATION_SUPPLIED
-    | NEGOTIATE_IDENTIFY;
+/// Explicit allow-list of `NegotiateFlags` bits (MS-NLMP 2.2.2.5) a Type 3
+/// message may echo from the server's Type 2 challenge.
+///
+/// Every other bit — including `NEGOTIATE_OEM`, `NEGOTIATE_DATAGRAM`,
+/// `NEGOTIATE_LM_KEY`, `NEGOTIATE_ANONYMOUS`, `NEGOTIATE_OEM_DOMAIN_SUPPLIED`,
+/// `NEGOTIATE_OEM_WORKSTATION_SUPPLIED`, `NEGOTIATE_LOCAL_CALL`,
+/// `NEGOTIATE_IDENTIFY`, and all reserved bits — is cleared so a hostile
+/// Type 2 cannot smuggle unexpected or reserved flags into Type 3.
+pub(crate) const TYPE3_ALLOWED_FLAGS: u32 = NEGOTIATE_UNICODE
+    | REQUEST_TARGET
+    | NEGOTIATE_SIGN
+    | NEGOTIATE_SEAL
+    | NEGOTIATE_NTLM
+    | NEGOTIATE_ALWAYS_SIGN
+    | TARGET_TYPE_DOMAIN
+    | TARGET_TYPE_SERVER
+    | NEGOTIATE_EXTENDED_SESSIONSECURITY
+    | NEGOTIATE_TARGET_INFO
+    | NEGOTIATE_VERSION
+    | NEGOTIATE_128
+    | NEGOTIATE_KEY_EXCH
+    | NEGOTIATE_56;
 
 pub(crate) const TYPE1_FLAGS: u32 = NEGOTIATE_UNICODE
     | REQUEST_TARGET

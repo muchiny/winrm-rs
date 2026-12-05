@@ -452,8 +452,8 @@ pub enum NtlmError {
     ///   `NTLMSSP` signature, the wrong message type, a field outside the
     ///   message;
     /// - a challenge this client refuses: one that does not negotiate what
-    ///   the session needs (NTLMv2 session security and 128-bit keys; with
-    ///   message encryption, signing, sealing and key exchange too, and the
+    ///   the session needs (NTLMv2 session security, 128-bit keys and key
+    ///   exchange; with message encryption, signing and sealing too, and the
     ///   server's names), or that asks for an anonymous or a datagram
     ///   session;
     /// - a field of an outgoing message too large for its 16-bit length or

@@ -526,6 +526,77 @@ impl<S> WinrmClientBuilder<S> {
         self
     }
 
+    /// Select a specific Kerberos client principal (for example
+    /// `"alice@CORP.LOCAL"`) instead of the process default credential cache
+    /// principal.
+    ///
+    /// Applies to [`AuthMethod::Kerberos`](crate::AuthMethod::Kerberos),
+    /// [`AuthMethod::Negotiate`](crate::AuthMethod::Negotiate), and
+    /// Kerberos-inside-[`AuthMethod::CredSsp`](crate::AuthMethod::CredSsp)
+    /// when the `kerberos` feature is enabled. On Unix this selects the named
+    /// principal from a credential cache collection (`DIR:`, `KCM:`,
+    /// `KEYRING:`) or supplies the principal for
+    /// [`kerberos_password_auth`](Self::kerberos_password_auth); on Windows it
+    /// selects the principal through SSPI.
+    ///
+    /// [`build`](WinrmClientBuilder::build) refuses the option with
+    /// [`WinrmError::Config`] if the `kerberos` feature is not enabled, the
+    /// auth method is not Kerberos/Negotiate/CredSSP, or the principal is not a
+    /// single-component `user` or `user@REALM` (non-empty, at most 512 bytes,
+    /// no whitespace, control characters, `\`, or `/`, and non-empty user and
+    /// realm parts around `@`).
+    pub fn kerberos_principal(mut self, principal: impl Into<String>) -> Self {
+        self.options.kerberos_principal = Some(principal.into());
+        self
+    }
+
+    /// Acquire a Kerberos TGT directly from the KDC using [`WinrmCredentials`]
+    /// via GSS-API `gss_acquire_cred_with_password` (RFC 5588), without
+    /// running external `kinit` or touching `KRB5CCNAME`. Unix only (requires
+    /// the `kerberos` feature). Default: `false`.
+    ///
+    /// The client principal is taken from
+    /// [`kerberos_principal`](Self::kerberos_principal) when set, otherwise
+    /// derived from [`WinrmCredentials`]: `username` as-is when it already
+    /// contains `@` or when `domain` is empty (the KDC library appends
+    /// `default_realm`), or `<username>@<DOMAIN>` (with `domain` upper-cased)
+    /// when `domain` is non-empty. NetBIOS `DOMAIN\user` syntax is rejected
+    /// because the NetBIOS name is not guaranteed to match the DNS Kerberos
+    /// realm; pass an explicit [`kerberos_principal`](Self::kerberos_principal)
+    /// instead. The password comes from [`WinrmCredentials::password`] and is
+    /// held in a `Zeroizing` buffer shared via `Arc` without per-request
+    /// cloning.
+    ///
+    /// Each fresh Kerberos handshake acquires a short-lived initiator
+    /// credential in an isolated `MEMORY:` cache (no TGT is cached across
+    /// connections; under [`EncryptionMode::Auto`](crate::EncryptionMode::Auto)
+    /// connection pooling amortizes this across requests, whereas
+    /// [`EncryptionMode::Never`](crate::EncryptionMode::Never) and CredSSP
+    /// perform an AS-REQ per request).
+    ///
+    /// Applies to [`AuthMethod::Kerberos`](crate::AuthMethod::Kerberos),
+    /// [`AuthMethod::Negotiate`](crate::AuthMethod::Negotiate), and
+    /// Kerberos-inside-[`AuthMethod::CredSsp`](crate::AuthMethod::CredSsp).
+    /// Failures of `gss_acquire_cred_with_password` itself (wrong password,
+    /// revoked/expired account, or unreachable/blocked KDC) **fail closed**
+    /// with [`WinrmError::Authentication`] and never silently fall back to
+    /// `NTLMv2`. Under `Negotiate` and `CredSsp`, fallback to `NTLMv2` occurs
+    /// only if client credential acquisition succeeded but no service ticket
+    /// could be obtained for the target SPN (for example, an IP or workgroup
+    /// host absent from the KDC).
+    ///
+    /// [`build`](WinrmClientBuilder::build) fails with [`WinrmError::Config`]
+    /// when `enabled` is `true` and any of the following holds: the `kerberos`
+    /// feature is not enabled, the target platform is not Unix (Windows SSPI
+    /// does not expose password-based Kerberos acquisition through
+    /// `cross-krb5`), the auth method is not Kerberos/Negotiate/CredSSP, the
+    /// password is empty or contains a NUL byte, or no valid client principal
+    /// can be determined.
+    pub fn kerberos_password_auth(mut self, enabled: bool) -> Self {
+        self.options.kerberos_password_auth = enabled;
+        self
+    }
+
     /// Start PowerShell with `-NoProfile -NonInteractive` in `run_powershell`
     /// and `Shell::run_powershell`: the host's profile scripts do not run, and
     /// a prompt (`Read-Host`, a confirmation) fails at once instead of
@@ -647,6 +718,14 @@ impl WinrmClientBuilder<Ready> {
     /// - [`pin_server_certificate_sha256`](Self::pin_server_certificate_sha256)
     ///   with a value that is not 64 hex digits, with
     ///   `accept_invalid_certs = true`, or without `use_tls = true`;
+    /// - [`kerberos_principal`](Self::kerberos_principal) without the
+    ///   `kerberos` feature, with an auth method other than
+    ///   Kerberos/Negotiate/CredSSP, or with a principal that is not a valid
+    ///   single-component `user` or `user@REALM`;
+    /// - [`kerberos_password_auth(true)`](Self::kerberos_password_auth) without
+    ///   the `kerberos` feature, on non-Unix platforms, with an auth method
+    ///   other than Kerberos/Negotiate/CredSSP, with an empty password or a
+    ///   password containing a NUL byte, or without a usable client principal;
     /// - a file given to
     ///   [`add_root_certificates_pem`](Self::add_root_certificates_pem) that
     ///   cannot be read or holds no usable certificate,
@@ -674,6 +753,17 @@ impl WinrmClientBuilder<Ready> {
         client.remote_path_policy = self.remote_path_policy;
         client.max_download_bytes = self.max_download_bytes;
         Ok(client)
+    }
+
+    /// Build a synchronous [`BlockingClient`](crate::blocking::BlockingClient)
+    /// directly from this builder.
+    ///
+    /// # Errors
+    ///
+    /// The same configuration and TLS errors as [`build`](Self::build).
+    #[cfg(feature = "blocking")]
+    pub fn build_blocking(self) -> Result<crate::blocking::BlockingClient, WinrmError> {
+        Ok(crate::blocking::BlockingClient::from_async(self.build()?))
     }
 }
 

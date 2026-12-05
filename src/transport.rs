@@ -107,7 +107,7 @@ enum SealedFailure {
 /// Transport settings chosen through [`crate::WinrmClientBuilder`], beside
 /// [`WinrmConfig`]. Plain data only, so the builder keeps its auto traits
 /// (`UnwindSafe`, `RefUnwindSafe`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct TransportOptions {
     /// Whether the proxy environment variables are read when
     /// [`WinrmConfig::proxy`] is `None` (see [`proxy::ProxyRoute::resolve`]).
@@ -121,9 +121,42 @@ pub(crate) struct TransportOptions {
     /// The NTLM `Workstation` field the caller set (UTF-16LE, reduced by
     /// `ntlm::sanitize_workstation`); `None` sends the detected name.
     pub(crate) workstation: Option<Vec<u8>>,
+    /// Explicit Kerberos client principal name (e.g. `alice@CORP.LOCAL`) to
+    /// select from the ticket cache or SSPI instead of the default principal.
+    pub(crate) kerberos_principal: Option<String>,
+    /// Acquire a Kerberos TGT directly from the KDC using `WinrmCredentials`
+    /// via GSS-API `gss_acquire_cred_with_password` (RFC 5588, Unix only).
+    pub(crate) kerberos_password_auth: bool,
     /// Whether `run_powershell` starts PowerShell with
     /// [`NON_INTERACTIVE_FLAGS`](crate::command::NON_INTERACTIVE_FLAGS).
     pub(crate) non_interactive_powershell: bool,
+}
+
+impl std::fmt::Debug for TransportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured so a new field cannot be left out silently.
+        let Self {
+            use_env_proxy,
+            tls,
+            proxy_session_auth,
+            workstation,
+            kerberos_principal,
+            kerberos_password_auth,
+            non_interactive_powershell,
+        } = self;
+        f.debug_struct("TransportOptions")
+            .field("use_env_proxy", use_env_proxy)
+            .field("tls", tls)
+            .field("proxy_session_auth", proxy_session_auth)
+            .field("workstation", workstation)
+            .field(
+                "kerberos_principal",
+                &kerberos_principal.as_ref().map(|_| "<redacted>"),
+            )
+            .field("kerberos_password_auth", kerberos_password_auth)
+            .field("non_interactive_powershell", non_interactive_powershell)
+            .finish()
+    }
 }
 
 impl Default for TransportOptions {
@@ -133,6 +166,8 @@ impl Default for TransportOptions {
             tls: TlsOptions::default(),
             proxy_session_auth: ProxySessionAuth::default(),
             workstation: None,
+            kerberos_principal: None,
+            kerberos_password_auth: false,
             non_interactive_powershell: true,
         }
     }
@@ -191,6 +226,32 @@ pub(crate) struct HttpTransport {
     /// fallback so it logs at most once per transport.
     #[cfg(feature = "kerberos")]
     ntlm_http_warned: std::sync::atomic::AtomicBool,
+}
+
+/// Kerberos selection mode when opening a dedicated connection.
+enum DedicatedAuthMode {
+    /// Normal dispatch based on `self.config.auth_method`.
+    Default,
+    /// Force Kerberos (already selected, or non-sealed `KerberosOverTls`),
+    /// optionally carrying a pre-flight initial context/credential from
+    /// `AuthMethod::Negotiate`.
+    KerberosOnly {
+        #[cfg(feature = "kerberos")]
+        initial: Option<Box<crate::auth::kerberos::KerberosInitial>>,
+    },
+}
+
+impl DedicatedAuthMode {
+    const fn from_flag(kerberos_only: bool) -> Self {
+        if kerberos_only {
+            Self::KerberosOnly {
+                #[cfg(feature = "kerberos")]
+                initial: None,
+            }
+        } else {
+            Self::Default
+        }
+    }
 }
 
 /// Parameters for a single dedicated-connection exchange (avoiding positional
@@ -355,7 +416,7 @@ impl HttpTransport {
         let auth = PreparedAuth::build(
             &config,
             credentials,
-            opts.workstation.clone(),
+            &opts,
             #[cfg(feature = "credssp")]
             credssp_tls,
             #[cfg(feature = "credssp")]
@@ -850,33 +911,46 @@ impl HttpTransport {
     }
 
     /// Open a sealed (or Kerberos-over-TLS) connection to `host`, bounded as a
-    /// whole by `budget`. When `kerberos_only` is true, or once Kerberos has
-    /// crossed the wire on iteration 0 (`closing == true`), refuses any
-    /// downgrade to NTLM.
+    /// whole by `budget`. When `mode` is [`DedicatedAuthMode::KerberosOnly`],
+    /// or once Kerberos has crossed the wire on iteration 0 (`closing == true`),
+    /// refuses any downgrade to NTLM.
     async fn open_authenticated_conn(
         &self,
         host: &str,
         url: &str,
         kind: ConnKind,
         budget: Duration,
-        mut kerberos_only: bool,
+        mut mode: DedicatedAuthMode,
     ) -> Result<Box<AuthConn>, WinrmError> {
         let method = &self.config.auth_method;
         let handshake = async {
             for _ in 0..2 {
                 let mut conn = self.new_conn_with_kind(host, kind)?;
+                let step_mode = match &mut mode {
+                    DedicatedAuthMode::Default => DedicatedAuthMode::Default,
+                    DedicatedAuthMode::KerberosOnly {
+                        #[cfg(feature = "kerberos")]
+                        initial,
+                    } => DedicatedAuthMode::KerberosOnly {
+                        #[cfg(feature = "kerberos")]
+                        initial: initial.take(),
+                    },
+                };
                 let (session, closing) = self
                     .sealing_handshake(
                         &conn.http,
                         conn.cert.as_ref(),
                         conn.gate.as_deref(),
                         url,
-                        kerberos_only,
+                        step_mode,
                     )
                     .await?;
                 if closing {
                     if session.auth_method() == AuthMethod::Kerberos {
-                        kerberos_only = true;
+                        mode = DedicatedAuthMode::KerberosOnly {
+                            #[cfg(feature = "kerberos")]
+                            initial: None,
+                        };
                     }
                     debug!(
                         method = method_name(method),
@@ -912,7 +986,7 @@ impl HttpTransport {
             not(feature = "kerberos"),
             expect(unused_variables, reason = "only used with the kerberos feature")
         )]
-        kerberos_only: bool,
+        mode: DedicatedAuthMode,
     ) -> Result<(Sealer, bool), WinrmError> {
         match self.config.auth_method {
             AuthMethod::Ntlm => self.ntlm_sealing_handshake(http, cert, gate, url).await,
@@ -923,35 +997,39 @@ impl HttpTransport {
                 Ok((Sealer::Kerberos(session), closing))
             }
             #[cfg(feature = "kerberos")]
-            AuthMethod::Negotiate if kerberos_only => {
-                self.kerberos_proxy_probe(url).await?;
-                let (session, closing) =
-                    self.auth.kerberos(url)?.establish(http, cert, url).await?;
-                Ok((Sealer::Kerberos(session), closing))
-            }
-            #[cfg(feature = "kerberos")]
-            AuthMethod::Negotiate => {
-                let krb = self.auth.kerberos(url)?;
-                match krb.try_initiate(None).await? {
-                    crate::auth::kerberos::KerberosInit::Ready { pending, token } => {
-                        self.kerberos_proxy_probe(url).await?;
-                        debug!(spn = %krb.service_principal, "Negotiate: selected Kerberos");
-                        let (session, closing) = krb
-                            .establish_with_initial(http, cert, url, Some((pending, token)))
-                            .await?;
-                        Ok((Sealer::Kerberos(session), closing))
-                    }
-                    crate::auth::kerberos::KerberosInit::Unavailable(reason) => {
-                        debug!(
-                            spn = %krb.service_principal,
-                            reason = %reason,
-                            "Negotiate: Kerberos ticket unavailable, falling back to NTLMv2"
-                        );
-                        self.warn_ntlm_over_http_once();
-                        self.ntlm_sealing_handshake(http, cert, gate, url).await
+            AuthMethod::Negotiate => match mode {
+                DedicatedAuthMode::KerberosOnly { initial } => {
+                    self.kerberos_proxy_probe(url).await?;
+                    let (session, closing) = self
+                        .auth
+                        .kerberos(url)?
+                        .establish_with_initial(http, cert, url, initial.map(|b| *b))
+                        .await?;
+                    Ok((Sealer::Kerberos(session), closing))
+                }
+                DedicatedAuthMode::Default => {
+                    let krb = self.auth.kerberos(url)?;
+                    match krb.try_initiate(None).await? {
+                        crate::auth::kerberos::KerberosInit::Ready(init) => {
+                            self.kerberos_proxy_probe(url).await?;
+                            debug!(spn = %krb.service_principal, "Negotiate: selected Kerberos");
+                            let (session, closing) = krb
+                                .establish_with_initial(http, cert, url, Some(init))
+                                .await?;
+                            Ok((Sealer::Kerberos(session), closing))
+                        }
+                        crate::auth::kerberos::KerberosInit::Unavailable(reason) => {
+                            debug!(
+                                spn = %krb.service_principal,
+                                reason = %reason,
+                                "Negotiate: Kerberos ticket unavailable, falling back to NTLMv2"
+                            );
+                            self.warn_ntlm_over_http_once();
+                            self.ntlm_sealing_handshake(http, cert, gate, url).await
+                        }
                     }
                 }
-            }
+            },
             #[cfg(not(feature = "kerberos"))]
             AuthMethod::Negotiate => self.ntlm_sealing_handshake(http, cert, gate, url).await,
             _ => Err(WinrmError::Internal(
@@ -989,7 +1067,7 @@ impl HttpTransport {
             .await
             .unwrap_or_else(|_| Err(WinrmError::Timeout(budget.as_secs().max(1))))?;
         match init {
-            crate::auth::kerberos::KerberosInit::Ready { .. } => {
+            crate::auth::kerberos::KerberosInit::Ready(initial) => {
                 debug!(spn = %krb.service_principal, "Negotiate (HTTPS): selected Kerberos");
                 let remaining = budget.saturating_sub(start.elapsed());
                 if remaining.is_zero() {
@@ -1001,7 +1079,9 @@ impl HttpTransport {
                         url,
                         ConnKind::KerberosOverTls,
                         remaining,
-                        true,
+                        DedicatedAuthMode::KerberosOnly {
+                            initial: Some(Box::new(initial)),
+                        },
                     )
                     .await?;
                 let state = DedicatedExchange {
@@ -1035,14 +1115,14 @@ impl HttpTransport {
     ) -> Result<String, WinrmError> {
         let krb = self.auth.kerberos(url)?;
         match krb.try_initiate(None).await? {
-            crate::auth::kerberos::KerberosInit::Ready { pending, token } => {
+            crate::auth::kerberos::KerberosInit::Ready(init) => {
                 self.kerberos_proxy_probe(url).await?;
                 debug!(spn = %krb.service_principal, "Negotiate (HTTP): selected Kerberos");
                 krb.send_authenticated_with_initial(
                     &self.http,
                     url,
                     request.body().to_owned(),
-                    (pending, token),
+                    init,
                 )
                 .await
             }
@@ -1080,7 +1160,8 @@ impl HttpTransport {
         let (conn, reused) = match self.pool.take_conn(host, kind) {
             Some(conn) => (conn, true),
             None => (
-                self.open_dedicated_conn(host, url, kind, !sealed).await?,
+                self.open_dedicated_conn(host, url, kind, DedicatedAuthMode::from_flag(!sealed))
+                    .await?,
                 false,
             ),
         };
@@ -1121,7 +1202,12 @@ impl HttpTransport {
             );
             drop(conn);
             conn = self
-                .open_dedicated_conn(host, url, state.kind, state.kerberos_only)
+                .open_dedicated_conn(
+                    host,
+                    url,
+                    state.kind,
+                    DedicatedAuthMode::from_flag(state.kerberos_only),
+                )
                 .await?;
             outcome = Self::exchange_on(&mut conn, url, request, sealed, cap).await;
         }
@@ -1155,9 +1241,9 @@ impl HttpTransport {
         host: &str,
         url: &str,
         kind: ConnKind,
-        kerberos_only: bool,
+        mode: DedicatedAuthMode,
     ) -> Result<Box<AuthConn>, WinrmError> {
-        self.open_dedicated_conn_with_budget(host, url, kind, self.request_budget(), kerberos_only)
+        self.open_dedicated_conn_with_budget(host, url, kind, self.request_budget(), mode)
             .await
     }
 
@@ -1169,10 +1255,10 @@ impl HttpTransport {
         url: &str,
         kind: ConnKind,
         budget: Duration,
-        kerberos_only: bool,
+        mode: DedicatedAuthMode,
     ) -> Result<Box<AuthConn>, WinrmError> {
         let mut conn = self
-            .open_authenticated_conn(host, url, kind, budget, kerberos_only)
+            .open_authenticated_conn(host, url, kind, budget, mode)
             .await?;
         if kind != ConnKind::Sealed {
             conn.session = None;

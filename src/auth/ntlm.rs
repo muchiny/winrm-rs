@@ -3,6 +3,8 @@
 // Supports NTLM message sealing (encryption) of SOAP bodies over HTTP, using
 // the multipart/encrypted MIME format of MS-WSMV 2.2.9.1.
 
+use std::sync::Arc;
+
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use zeroize::Zeroizing;
 
@@ -22,7 +24,7 @@ use crate::ntlm;
 /// when dropped.
 pub(crate) struct NtlmAuth {
     pub(crate) username: String,
-    pub(crate) password: Zeroizing<String>,
+    pub(crate) password: Arc<Zeroizing<String>>,
     pub(crate) domain: String,
     /// Largest response body read (see `transport::max_response_bytes`).
     pub(crate) max_response_bytes: usize,
@@ -446,7 +448,7 @@ impl NtlmAuth {
         let (type3, mut session_key) = ntlm::create_authenticate_message_http(
             &challenge,
             &self.username,
-            &self.password,
+            self.password.as_str(),
             &self.domain,
             &negotiated.type1,
             &type2_raw,

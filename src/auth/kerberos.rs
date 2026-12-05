@@ -3,7 +3,10 @@
 // Requires the `kerberos` feature. Uses `cross-krb5` which leverages
 // the system Kerberos library (libkrb5 on Linux, SSPI on Windows).
 //
-// Prerequisites: `kinit user@REALM` must have been run to obtain a TGT.
+// Prerequisites: either a local Kerberos ticket cache (`kinit user@REALM` /
+// SSPI, optionally selecting a principal via
+// `WinrmClientBuilder::kerberos_principal`) or direct password acquisition on
+// Unix via `WinrmClientBuilder::kerberos_password_auth(true)`.
 //
 // The tokens are raw Kerberos GSS-API tokens (mechanism krb5, RFC 4121), not
 // SPNEGO: they ride on the `Negotiate` HTTP scheme, whose Windows acceptor
@@ -27,6 +30,16 @@ use crate::error::WinrmError;
 pub(crate) struct KerberosAuth {
     /// The SPN the ticket is asked for, e.g. `HTTP/win-server.corp.local`.
     pub(crate) service_principal: String,
+    /// Optional explicit client principal (e.g. `alice@CORP.LOCAL`) selected
+    /// from the credential cache or SSPI, or used with password-based
+    /// acquisition.
+    #[cfg(feature = "kerberos")]
+    pub(crate) client_principal: Option<String>,
+    /// Optional client password for direct KDC acquisition via RFC 5588
+    /// `gss_acquire_cred_with_password` (Unix only, shared via `Arc` so no
+    /// per-request heap copy is made).
+    #[cfg(all(feature = "kerberos", unix))]
+    pub(crate) client_password: Option<std::sync::Arc<zeroize::Zeroizing<String>>>,
     /// Largest response body read (see `transport::max_response_bytes`).
     pub(crate) max_response_bytes: usize,
     /// Budget of one ticket request: the request budget of the client
@@ -491,14 +504,23 @@ pub(crate) fn finish_credssp_mutual(
     Ok(KerberosSession { ctx })
 }
 
+/// Pre-initiated Kerberos client context and initial AP-REQ token.
+#[cfg(feature = "kerberos")]
+pub(crate) struct KerberosInitial {
+    pub(crate) pending: cross_krb5::PendingClientCtx,
+    pub(crate) token: Vec<u8>,
+    /// Reusable password-acquired GSS-API initiator credential (Unix only) so
+    /// an HTTPS `Negotiate` probe does not trigger a second KDC AS-REQ when
+    /// re-binding the AP-REQ with TLS channel bindings.
+    #[cfg(unix)]
+    pub(crate) cred: Option<libgssapi::credential::Cred>,
+}
+
 /// Outcome of attempting to initiate a Kerberos client context locally.
 #[cfg(feature = "kerberos")]
 pub(crate) enum KerberosInit {
     /// A valid service ticket was acquired and the initial AP-REQ token built.
-    Ready {
-        pending: cross_krb5::PendingClientCtx,
-        token: Vec<u8>,
-    },
+    Ready(KerberosInitial),
     /// Local Kerberos initiation could not acquire a ticket for this target
     /// (e.g., no TGT, unknown realm, or SPN not in KDC). Safe to fall back
     /// before anything is sent on the wire.
@@ -523,34 +545,128 @@ impl wire::PendingStep for cross_krb5::PendingClientCtx {
     }
 }
 
+/// Acquire a fresh Kerberos initiator credential directly from the KDC using
+/// `principal` and `password` via GSS-API `gss_acquire_cred_with_password`
+/// (RFC 5588), without requiring an external `kinit` or touching `KRB5CCNAME`.
+#[cfg(all(feature = "kerberos", unix))]
+fn acquire_cred_with_password(
+    principal: &str,
+    password: &str,
+) -> Result<libgssapi::credential::Cred, String> {
+    use libgssapi::credential::{Cred as GssCred, CredUsage};
+    use libgssapi::name::Name;
+    use libgssapi::oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL, OidSet};
+
+    let name = Name::new(principal.as_bytes(), Some(GSS_NT_KRB5_PRINCIPAL))
+        .and_then(|n| n.canonicalize(Some(GSS_MECH_KRB5)))
+        .map_err(|e| format!("client principal: {e}"))?;
+    let mechs = OidSet::singleton(GSS_MECH_KRB5).map_err(|e| format!("krb5 mechanism OID: {e}"))?;
+    GssCred::acquire_with_password(
+        Some(&name),
+        password,
+        None,
+        CredUsage::Initiate,
+        Some(&mechs),
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(feature = "kerberos")]
 impl KerberosAuth {
     /// Attempt to initiate a Kerberos client context and produce the raw
     /// GSS-API initial token (AP-REQ).
     ///
-    /// Distinguishes local ticket unavailability ([`KerberosInit::Unavailable`],
-    /// e.g. no TGT or SPN absent from KDC) from hard transport/runtime errors
-    /// (`Timeout`, `Internal`) so [`AuthMethod::Negotiate`](crate::AuthMethod::Negotiate)
-    /// and CredSSP can fall back to NTLMv2 before anything crosses the wire.
+    /// Distinguishes target ticket unavailability ([`KerberosInit::Unavailable`],
+    /// e.g. no TGT in cache or target SPN absent from the KDC) from hard
+    /// client-authentication, transport, or runtime errors (`Authentication`,
+    /// `Timeout`, `Internal`). When `kerberos_password_auth(true)` is active,
+    /// any failure of `gss_acquire_cred_with_password` (wrong password,
+    /// revoked account, KDC unreachable/blocked) fails closed with
+    /// [`WinrmError::Authentication`] so [`AuthMethod::Negotiate`](crate::AuthMethod::Negotiate)
+    /// and CredSSP never silently downgrade to NTLMv2.
     pub(crate) async fn try_initiate(
         &self,
         channel_bindings: Option<Vec<u8>>,
     ) -> Result<KerberosInit, WinrmError> {
+        self.try_initiate_with_cred(
+            channel_bindings,
+            #[cfg(unix)]
+            None,
+        )
+        .await
+    }
+
+    async fn try_initiate_with_cred(
+        &self,
+        channel_bindings: Option<Vec<u8>>,
+        #[cfg(unix)] preacquired_cred: Option<libgssapi::credential::Cred>,
+    ) -> Result<KerberosInit, WinrmError> {
         let service_principal = self.service_principal.clone();
+        let client_principal = self.client_principal.clone();
+        #[cfg(unix)]
+        let client_password = self.client_password.as_ref().map(std::sync::Arc::clone);
         run_blocking_bounded(self.kdc_timeout, self.kdc_slots.clone(), move || {
             use cross_krb5::{ClientCtx, InitiateFlags};
             // Empty flags: mutual authentication and confidentiality are both
             // requested and required by cross-krb5.
+            #[cfg(unix)]
+            if let Some(gss_cred) = preacquired_cred {
+                return match ClientCtx::new_with_cred(
+                    InitiateFlags::empty(),
+                    cross_krb5::Cred::from(gss_cred),
+                    &service_principal,
+                    channel_bindings.as_deref(),
+                ) {
+                    Ok((pending, token)) => Ok(KerberosInit::Ready(KerberosInitial {
+                        pending,
+                        token: token.to_vec(),
+                        cred: None,
+                    })),
+                    Err(e) => Ok(KerberosInit::Unavailable(e.to_string())),
+                };
+            }
+            #[cfg(unix)]
+            if let Some(password) = client_password {
+                let Some(principal) = client_principal.as_deref() else {
+                    return Err(WinrmError::Internal(
+                        "Kerberos password auth without resolved client principal".into(),
+                    ));
+                };
+                // Client credential acquisition against the KDC fails closed:
+                // wrong password, revoked/expired account, or blocked KDC must
+                // not silently fall back to NTLMv2 under Negotiate or CredSSP.
+                let gss_cred =
+                    acquire_cred_with_password(principal, password.as_str()).map_err(|e| {
+                        WinrmError::Authentication(format!(
+                            "Kerberos password authentication failed: {e}"
+                        ))
+                    })?;
+                return match ClientCtx::new_with_cred(
+                    InitiateFlags::empty(),
+                    cross_krb5::Cred::from(gss_cred.clone()),
+                    &service_principal,
+                    channel_bindings.as_deref(),
+                ) {
+                    Ok((pending, token)) => Ok(KerberosInit::Ready(KerberosInitial {
+                        pending,
+                        token: token.to_vec(),
+                        cred: Some(gss_cred),
+                    })),
+                    Err(e) => Ok(KerberosInit::Unavailable(e.to_string())),
+                };
+            }
             match ClientCtx::new(
                 InitiateFlags::empty(),
-                None, // use default credentials (from kinit)
+                client_principal.as_deref(),
                 &service_principal,
                 channel_bindings.as_deref(),
             ) {
-                Ok((pending, token)) => Ok(KerberosInit::Ready {
+                Ok((pending, token)) => Ok(KerberosInit::Ready(KerberosInitial {
                     pending,
                     token: token.to_vec(),
-                }),
+                    #[cfg(unix)]
+                    cred: None,
+                })),
                 Err(e) => Ok(KerberosInit::Unavailable(e.to_string())),
             }
         })
@@ -574,8 +690,28 @@ impl KerberosAuth {
         &self,
         channel_bindings: Option<Vec<u8>>,
     ) -> Result<(cross_krb5::PendingClientCtx, String), WinrmError> {
-        match self.try_initiate(channel_bindings).await? {
-            KerberosInit::Ready { pending, token } => Ok((pending, Self::negotiate_header(&token))),
+        self.initiate_with_cred(
+            channel_bindings,
+            #[cfg(unix)]
+            None,
+        )
+        .await
+    }
+
+    async fn initiate_with_cred(
+        &self,
+        channel_bindings: Option<Vec<u8>>,
+        #[cfg(unix)] preacquired_cred: Option<libgssapi::credential::Cred>,
+    ) -> Result<(cross_krb5::PendingClientCtx, String), WinrmError> {
+        match self
+            .try_initiate_with_cred(
+                channel_bindings,
+                #[cfg(unix)]
+                preacquired_cred,
+            )
+            .await?
+        {
+            KerberosInit::Ready(init) => Ok((init.pending, Self::negotiate_header(&init.token))),
             KerberosInit::Unavailable(e) => {
                 Err(WinrmError::Authentication(format!("Kerberos init: {e}")))
             }
@@ -657,16 +793,18 @@ impl KerberosAuth {
     }
 
     /// Like [`Self::establish`], reusing an already-initiated plain-HTTP
-    /// `(pending, token)` pair when `url` is not `https://` so Negotiate does
-    /// not acquire a second token before sending the AP-REQ. Over `https://`,
-    /// any unbound `initial` is discarded and a CBT-bound token is initiated
-    /// after probing and pinning the server certificate.
+    /// [`KerberosInitial`] when `url` is not `https://` so Negotiate does not
+    /// acquire a second token before sending the AP-REQ. Over `https://`, the
+    /// unbound pending context is dropped and a CBT-bound token is initiated
+    /// after probing and pinning the server certificate, reusing any
+    /// password-acquired GSS-API credential so the KDC is not hit with a second
+    /// AS-REQ.
     pub(crate) async fn establish_with_initial(
         &self,
         http: &reqwest::Client,
         cert: Option<&crate::tls::CertHandle>,
         url: &str,
-        initial: Option<(cross_krb5::PendingClientCtx, Vec<u8>)>,
+        initial: Option<KerberosInitial>,
     ) -> Result<(KerberosSession, bool), WinrmError> {
         use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
         let bound = if url.starts_with("https://") {
@@ -686,8 +824,18 @@ impl KerberosAuth {
             None
         };
         let (pending, auth_header) = match (bound.as_deref(), initial) {
-            (None, Some((pending, token))) => (pending, Self::negotiate_header(&token)),
-            (bound_der, _) => {
+            (None, Some(init)) => (init.pending, Self::negotiate_header(&init.token)),
+            (bound_der, initial) => {
+                // Drop the unbound `PendingClientCtx` before reusing its
+                // `gss_cred` handle so MIT krb5 never sees concurrent access to
+                // the underlying `MEMORY:` credential cache.
+                #[cfg(unix)]
+                let preacquired = initial.and_then(|init| {
+                    drop(init.pending);
+                    init.cred
+                });
+                #[cfg(not(unix))]
+                drop(initial);
                 let bindings = bound_der
                     .map(|der| {
                         crate::ntlm::crypto::tls_server_end_point(der).ok_or_else(|| {
@@ -698,7 +846,12 @@ impl KerberosAuth {
                         })
                     })
                     .transpose()?;
-                self.initiate(bindings).await?
+                self.initiate_with_cred(
+                    bindings,
+                    #[cfg(unix)]
+                    preacquired,
+                )
+                .await?
             }
         };
         let resp = http
@@ -741,18 +894,23 @@ impl KerberosAuth {
         Ok((KerberosSession { ctx }, closing))
     }
     /// Send one unsealed Kerberos request over plain HTTP using an
-    /// already-initiated `(ctx, token)` pair (used by `AuthMethod::Negotiate`
+    /// already-initiated [`KerberosInitial`] (used by `AuthMethod::Negotiate`
     /// after pre-flight ticket acquisition).
     pub(crate) async fn send_authenticated_with_initial(
         &self,
         http: &reqwest::Client,
         url: &str,
         body: String,
-        initial: (cross_krb5::PendingClientCtx, Vec<u8>),
+        initial: KerberosInitial,
     ) -> Result<String, WinrmError> {
-        let (ctx, token) = initial;
-        self.send_initiated(http, url, body, ctx, &Self::negotiate_header(&token))
-            .await
+        self.send_initiated(
+            http,
+            url,
+            body,
+            initial.pending,
+            &Self::negotiate_header(&initial.token),
+        )
+        .await
     }
 
     async fn send_initiated(

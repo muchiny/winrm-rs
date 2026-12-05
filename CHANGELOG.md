@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Synchronous `blocking` feature (`winrm_rs::blocking`)**: optional
+  `BlockingClient` (plus `WinrmClientBuilder::build_blocking` and
+  `From<WinrmClient>`/`Into<WinrmClient>`), `BlockingShell`, and
+  `BlockingCommandStream` (implementing `Iterator<Item = Result<StreamEvent, WinrmError>>`
+  and `FusedIterator`) backed by a lazily initialized global single-worker Tokio
+  runtime (`OnceLock`). Calling from inside an active Tokio runtime returns
+  `Err(WinrmError::Internal(_))` rather than panicking.
+- **Per-client Kerberos ergonomics**:
+  - `WinrmClientBuilder::kerberos_principal` selects an explicit client
+    principal (Unix credential cache collections and Windows SSPI) without
+    mutating `KRB5CCNAME`.
+  - `WinrmClientBuilder::kerberos_password_auth` acquires a Kerberos TGT
+    directly from the KDC on Unix via RFC 5588
+    `gss_acquire_cred_with_password` (`libgssapi::credential::Cred::acquire_with_password`)
+    without external `kinit` or touching `KRB5CCNAME`; client credential
+    acquisition failures fail closed (no silent NTLMv2 fallback under
+    `Negotiate` or `CredSsp`).
+  - Architecture Decision Record (`docs/adr/0001-kerberos-pure-rust-backend.md`)
+    documenting per-client `ccache`/`keytab` constraints under
+    `#![forbid(unsafe_code)]` and evaluating pure-Rust Kerberos backends
+    (`sspi-rs`, `krb5`, upstream `libgssapi::Cred::acquire_from`).
 - **`AuthMethod::Negotiate`**: heterogeneous-fleet authentication that selects
   Kerberos when the `kerberos` feature is enabled and a valid service ticket
   for `HTTP/<host>` is available locally, otherwise falling back to NTLMv2
@@ -106,6 +127,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `server_seq_num == Some(0)`, and enforced `FLAG_SEALED` /
     `!FLAG_SENT_BY_ACCEPTOR` on the Windows SSPI branch of Kerberos
     `windows_layout`.
+- **Assurance, supply-chain & test-suite hygiene**:
+  - Moved the lab-only debug environment hooks (`SSLKEYLOGFILE`,
+    `CREDSSP_DUMP`, `CREDSSP_DEBUG`, `CREDSSP_FIXED_CC`, `CREDSSP_FIXED_RSK`,
+    `CREDSSP_FIXED_NONCE`) from Cargo feature `__internal` (which unifies
+    across dependencies) to private `--cfg winrm_internal_debug` (registered
+    under `[lints.rust] unexpected_cfgs`); release builds continue to compile
+    them out even when `--cfg winrm_internal_debug` is set.
+  - Certified six direct security-critical dependencies (`md4`, `md-5`,
+    `quick-xml`, `secrecy`, `subtle`, `zeroize`) in `supply-chain/audits.toml`
+    and removed their `cargo vet` exemptions from `supply-chain/config.toml`.
+  - Split `tests/integration_real.rs` into thematic submodules under
+    `tests/integration_real/` and excluded the live Hyper-V lab suite from the
+    published `crates.io` tarball (`Cargo.toml` `include`).
+  - Expanded CI coverage to include `--features credssp,kerberos,blocking`
+    together with the MIT KDC integration tests (`tests/kerberos_kdc.rs`).
 
 ## [3.1.0] - 2026-12-03
 

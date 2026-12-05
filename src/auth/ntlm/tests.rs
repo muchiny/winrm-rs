@@ -404,7 +404,7 @@ async fn several_seen_certificates_do_not_stop_ntlm_over_plain_http() {
     let fake = crate::test_ntlm_server::FakeNtlmServer::mount(&server).await;
     let auth = NtlmAuth {
         username: crate::test_ntlm_server::USER.into(),
-        password: Zeroizing::new(crate::test_ntlm_server::PASS.into()),
+        password: Arc::new(Zeroizing::new(crate::test_ntlm_server::PASS.into())),
         domain: String::new(),
         max_response_bytes: 1 << 20,
         workstation: None,
@@ -436,7 +436,7 @@ fn a_certificate_without_a_binding_hash_stops_the_handshake_over_tls() {
 
     let auth = NtlmAuth {
         username: crate::test_ntlm_server::USER.into(),
-        password: Zeroizing::new(crate::test_ntlm_server::PASS.into()),
+        password: Arc::new(Zeroizing::new(crate::test_ntlm_server::PASS.into())),
         domain: String::new(),
         max_response_bytes: 1 << 20,
         workstation: None,
@@ -509,7 +509,7 @@ fn answer_challenge_embeds_normalized_target_name_spn() {
 
     let auth = NtlmAuth {
         username: crate::test_ntlm_server::USER.into(),
-        password: Zeroizing::new(crate::test_ntlm_server::PASS.into()),
+        password: Arc::new(Zeroizing::new(crate::test_ntlm_server::PASS.into())),
         domain: String::new(),
         max_response_bytes: 1 << 20,
         workstation: None,

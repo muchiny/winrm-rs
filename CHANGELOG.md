@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-06
+
+Feature, ergonomics, and security release on top of 3.0.0, with no breaking
+API changes: streaming file transfers (O(1) RAM) and large PowerShell scripts
+over `stdin`, high-level `CommandStream` API and `Shell` timeout/cancel
+parity, `AuthMethod::Negotiate`, Kerberos-inside-CredSSP and CredSSP
+stabilization, per-client Kerberos principal and password auth (RFC 5588),
+optional synchronous `blocking` facade, SOAP/WQL/NTLM/CredSSP protocol and
+security hardening, and supply-chain certifications.
+
 ### Added
 
 - **Synchronous `blocking` feature (`winrm_rs::blocking`)**: optional
@@ -60,15 +70,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Shell` without tearing down the shell itself, sending best-effort
   `signal_terminate` on expiry.
 - **Streaming file transfers with composable options**: `TransferOptions`,
-  `TransferProgress`, `WinrmClient::upload_file_with_progress`,
+  `TransferProgress`, `WinrmClient::upload_file_with_timeout`,
+  `WinrmClient::upload_file_with_cancel`,
+  `WinrmClient::upload_file_with_progress`,
   `WinrmClient::upload_file_with_options`,
+  `WinrmClient::download_file_with_cancel`,
   `WinrmClient::download_file_with_progress`,
   `WinrmClient::download_file_with_options`, and
   `WinrmClientBuilder::max_download_bytes` (default 1 GiB; `None` disables
   the cap), supporting progress callbacks, per-transfer download size caps,
-  and optional end-to-end SHA-256 verification.
+  bounded remote shell cleanup on timeout or cancellation, and optional
+  end-to-end SHA-256 verification.
 - `TransferError::SizeLimit { limit }` and
   `TransferError::ChecksumMismatch { expected, actual }`.
+- Common trait implementations: `Debug`, `Clone`, `PartialEq`, `Eq` on
+  `ReceiveOutput`; `Clone`, `PartialEq`, `Eq` on `CommandOutput`; `PartialEq`,
+  `Eq` on `AuthMethod`; `Eq` on `EncryptionMode`; `Debug` on
+  `NeedsCredentials` and `Ready`; and redacted `Debug` on `WinrmClient`,
+  `WinrmClientBuilder`, and `Shell`.
+- `#[tracing::instrument]` spans on `upload_file`, `download_file`,
+  `run_command_with_cancel`, and `run_powershell_with_cancel`.
 
 ### Changed
 
@@ -106,80 +127,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   allocating or decoding incoming chunks, bounds early-exit draining on
   `stdin` runs, and reclaims oversized `ClixmlDecoder` buffer capacity once
   drained.
+- **`WinrmClientBuilder` typestate ergonomics**: the seven setters independent
+  of credentials (`before_send`, `before_send_with`, `proxy_session_auth`,
+  `ntlm_workstation`, `non_interactive_powershell`, `log_soap_bodies`,
+  `remote_path_policy`) are now available on `WinrmClientBuilder<S>` before or
+  after `.credentials(...)`.
+- **Fail-fast config & XML 1.0 input validation**: request inputs containing
+  illegal XML 1.0 control characters (`U+0000..=U+0008`, `U+000B`, `U+000C`,
+  `U+000E..=U+001F`, `U+FFFE`, `U+FFFF`) are rejected fail-closed with
+  `WinrmError::Config` at `WinrmClient`/`Shell` entry points (`xml_escape`
+  replaces them with `U+FFFD` as defense in depth). `AuthMethod::CredSsp`
+  without the `credssp` feature and target hosts sharing an `https://` proxy
+  hostname now fail fast with `WinrmError::Config` before acquiring a
+  connection slot or invoking `before_send`.
+- **Internal transport modularisation**: split `src/transport.rs` into
+  cohesive submodules (`host`, `pool`, `proxy`, `retry`, `routing`),
+  introduced a typed `SoapRequest` boundary (inline `wsmv:SessionId` injection
+  at construction, avoiding per-request `Action`/`MessageID` re-parsing), and
+  pre-built per-client authenticators once at construction instead of cloning
+  passwords per request.
 - `examples/streaming.rs` now demonstrates `Shell::stream_command` and
   `StreamEvent` instead of manual `receive_next` polling.
-- **Internal transport modularisation & security hardening**:
-  - Split `src/transport.rs` into cohesive submodules (`host`, `pool`,
-    `proxy`, `retry`, `routing`), introduced a typed `SoapRequest` boundary
-    (inline `wsmv:SessionId` injection at construction, avoiding per-request
-    `Action`/`MessageID` re-parsing), and pre-built per-client authenticators
-    once at construction instead of cloning passwords per request.
-  - `BasicAuth` now rejects usernames containing `:` (RFC 7617 §2) at client
-    construction and builds the `Authorization: Basic` header directly inside
-    exact-sized `Zeroizing<String>` buffers.
-  - Zeroized the temporary scheme-prefixed URL in `parse_proxy_url`, bounded
-    the per-client `proxy_warned` and Kerberos `proxy_probes` caches (256
-    entries FIFO), explicitly set `NO_COMPRESSION | NO_RENEGOTIATION` and a
-    256 KiB plaintext cap on the inner CredSSP OpenSSL TLS 1.2 channel,
-    switched NTLM Type 3 flags to an explicit allow-list (`0xe28b_8235`),
-    required `NEGOTIATE_KEY_EXCH` unconditionally in `check_challenge`,
-    guarded the server RC4 keystream reset in `verify_mech_list_mic` on
-    `server_seq_num == Some(0)`, and enforced `FLAG_SEALED` /
-    `!FLAG_SENT_BY_ACCEPTOR` on the Windows SSPI branch of Kerberos
-    `windows_layout`.
-- **Assurance, supply-chain & test-suite hygiene**:
-  - Moved the lab-only debug environment hooks (`SSLKEYLOGFILE`,
-    `CREDSSP_DUMP`, `CREDSSP_DEBUG`, `CREDSSP_FIXED_CC`, `CREDSSP_FIXED_RSK`,
-    `CREDSSP_FIXED_NONCE`) from Cargo feature `__internal` (which unifies
-    across dependencies) to private `--cfg winrm_internal_debug` (registered
-    under `[lints.rust] unexpected_cfgs`); release builds continue to compile
-    them out even when `--cfg winrm_internal_debug` is set.
+- **Assurance, supply-chain & CI hygiene**:
   - Certified six direct security-critical dependencies (`md4`, `md-5`,
-    `quick-xml`, `secrecy`, `subtle`, `zeroize`) in `supply-chain/audits.toml`
-    and removed their `cargo vet` exemptions from `supply-chain/config.toml`.
+    `quick-xml`, `secrecy`, `subtle`, `zeroize` including the `1.9.1 -> 1.9.2`
+    delta) in `supply-chain/audits.toml`, removed their `cargo vet`
+    exemptions, set `audit-as-crates-io = false` for `winrm-rs` in
+    `supply-chain/config.toml`, and refreshed `Cargo.lock` and GitHub Actions
+    pins.
   - Split `tests/integration_real.rs` into thematic submodules under
     `tests/integration_real/` and excluded the live Hyper-V lab suite from the
     published `crates.io` tarball (`Cargo.toml` `include`).
   - Expanded CI coverage to include `--features credssp,kerberos,blocking`
-    together with the MIT KDC integration tests (`tests/kerberos_kdc.rs`).
-
-## [3.1.0] - 2026-12-03
-
-Protocol, security, and API ergonomics hardening on top of 3.0.0, with no
-breaking API changes: SOAP `OptionSet` placement in `<s:Header>`, custom WQL
-namespace preservation on `Pull`, CredSSP Active Directory domain auth, strict
-ASN.1 DER and RFC 9110 `WWW-Authenticate` parsing, NTLM-over-TLS certificate
-pinning and `ConnGate` continuity, relaxed `WinrmClientBuilder` typestate,
-and timeout/cancel variants for file transfers.
-
-### Added
-
-- `WinrmClient::upload_file_with_timeout`, `WinrmClient::upload_file_with_cancel`,
-  and `WinrmClient::download_file_with_cancel`, with bounded remote shell
-  cleanup on timeout or cancellation.
-- Common trait implementations: `Debug`, `Clone`, `PartialEq`, `Eq` on
-  `ReceiveOutput`; `Clone`, `PartialEq`, `Eq` on `CommandOutput`; `PartialEq`,
-  `Eq` on `AuthMethod`; `Eq` on `EncryptionMode`; `Debug` on
-  `NeedsCredentials` and `Ready`; and redacted `Debug` on `WinrmClient`,
-  `WinrmClientBuilder`, and `Shell`.
-- `#[tracing::instrument]` spans on `upload_file`, `download_file`,
-  `run_command_with_cancel`, and `run_powershell_with_cancel`.
-
-### Changed
-
-- `WinrmClientBuilder`: the seven setters independent of credentials
-  (`before_send`, `before_send_with`, `proxy_session_auth`,
-  `ntlm_workstation`, `non_interactive_powershell`, `log_soap_bodies`,
-  `remote_path_policy`) are now available on `WinrmClientBuilder<S>` before or
-  after `.credentials(...)`.
-- Request inputs containing illegal XML 1.0 control characters
-  (`U+0000..=U+0008`, `U+000B`, `U+000C`, `U+000E..=U+001F`, `U+FFFE`,
-  `U+FFFF`) are rejected fail-closed with `WinrmError::Config` at
-  `WinrmClient`/`Shell` entry points; `xml_escape` replaces them with `U+FFFD`
-  as defense in depth.
-- `AuthMethod::CredSsp` without the `credssp` feature and target hosts sharing
-  an `https://` proxy hostname now fail fast with `WinrmError::Config` before
-  acquiring a connection slot or invoking `before_send`.
+    together with the MIT KDC integration tests (`tests/kerberos_kdc.rs` with
+    dynamic port selection in `scripts/ci-kdc.sh`), added `--features kerberos`
+    to the `msrv` job, narrowed `proofs.yml` path triggers with Aeneas
+    caching, cached `cargo-fuzz`, and added `/fuzz` to Dependabot.
 
 ### Fixed
 
@@ -206,14 +189,8 @@ and timeout/cancel variants for file transfers.
 - **CredSSP `WWW-Authenticate` parsing**: `extract_credssp_token_str` now
   parses top-level challenges per RFC 9110 §11.6.1 (handling quoted strings,
   scheme boundaries, and `1*SP`) instead of substring-matching `"credssp "`.
-- **Documentation, CI, and supply chain**: fixed stale docs in `README.md`,
-  `CONTRIBUTING.md`, `deny.toml`, `src/lib.rs`, `src/config.rs`,
-  `src/error.rs`, and documented `run_powershell*` (8,191-char `cmd.exe` limit)
-  and `upload_file`/`download_file` sizing limits; set
-  `audit-as-crates-io = false` for `winrm-rs` in `supply-chain/config.toml`;
-  added `--features kerberos` to the `msrv` CI job, narrowed `proofs.yml` path
-  triggers with Aeneas caching, cached `cargo-fuzz`, and added `/fuzz` to
-  Dependabot.
+- **Documentation**: fixed stale docs in `README.md`, `CONTRIBUTING.md`,
+  `deny.toml`, `src/lib.rs`, `src/config.rs`, and `src/error.rs`.
 
 ### Security
 
@@ -231,10 +208,27 @@ and timeout/cancel variants for file transfers.
   `NTSTATUS` decoding for `[4] errorCode` (supporting both signed 4-byte
   Windows DER and minimal unsigned DER). `fuzz_asn1_cert` now exercises the
   production `x509-cert` SPKI extractor.
-- **Confinement of `__internal` debug hooks**: `CREDSSP_FIXED_CC`,
-  `CREDSSP_FIXED_RSK`, and `CREDSSP_DEBUG` are now confined to CredSSP only
-  (`debug_assertions`, `credssp`, `__internal`, and an explicit CredSSP flag)
-  and never affect non-CredSSP NTLM handshakes in debug builds.
+- **Auth, proxy, and inner-TLS hardening**:
+  - `BasicAuth` rejects usernames containing `:` (RFC 7617 §2) at client
+    construction and builds the `Authorization: Basic` header directly inside
+    exact-sized `Zeroizing<String>` buffers.
+  - Zeroized the temporary scheme-prefixed URL in `parse_proxy_url` and
+    bounded the per-client `proxy_warned` and Kerberos `proxy_probes` caches
+    (256 entries FIFO).
+  - Explicitly set `NO_COMPRESSION | NO_RENEGOTIATION` and a 256 KiB plaintext
+    cap on the inner CredSSP OpenSSL TLS 1.2 channel.
+  - Switched NTLM Type 3 flags to an explicit allow-list (`0xe28b_8235`),
+    required `NEGOTIATE_KEY_EXCH` unconditionally in `check_challenge`,
+    guarded the server RC4 keystream reset in `verify_mech_list_mic` on
+    `server_seq_num == Some(0)`, and enforced `FLAG_SEALED` /
+    `!FLAG_SENT_BY_ACCEPTOR` on the Windows SSPI branch of Kerberos
+    `windows_layout`.
+- **Isolation of lab-only debug hooks**: moved `SSLKEYLOGFILE`,
+  `CREDSSP_DUMP`, `CREDSSP_DEBUG`, `CREDSSP_FIXED_CC`, `CREDSSP_FIXED_RSK`,
+  and `CREDSSP_FIXED_NONCE` from Cargo feature `__internal` (which unifies
+  across dependencies) to private `--cfg winrm_internal_debug` (registered
+  under `[lints.rust] unexpected_cfgs`), confined CredSSP hooks to CredSSP
+  handshakes only, and ensured release builds compile them out unconditionally.
 
 ## [3.0.0] - 2026-11-15
 

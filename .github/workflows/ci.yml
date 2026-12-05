@@ -154,7 +154,7 @@ jobs:
       - name: Verify winrm_internal_debug hooks in debug builds
         env:
           RUSTFLAGS: "-D warnings --cfg winrm_internal_debug"
-        run: cargo test --locked --lib --features credssp ntlm::messages::tests::
+        run: 'cargo test --locked --lib --features credssp ntlm::messages::tests::'
 
   kerberos-windows:
     # The SSPI branch of cross-krb5 (and the `cfg(windows)` wrap code of

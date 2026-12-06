@@ -12,12 +12,16 @@ updates:
       actions:
         patterns: ["*"]
 
+  # Minor and patch bumps come as one PR per directory; majors stay separate.
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
+    groups:
+      cargo-minor-patch:
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: cargo
     directory: /fuzz
@@ -25,3 +29,6 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    groups:
+      fuzz-minor-patch:
+        update-types: ["minor", "patch"]

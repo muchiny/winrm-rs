@@ -53,8 +53,10 @@ notes.md
 # Lean proofs: what Lake downloads and builds (Mathlib, several gigabytes)
 /proofs/.lake/
 
-# SonarQube scanner working directory
+# SonarQube scanner working directory and CI reports (reproduced locally)
 /.scannerwork/
+/cobertura.xml
+/clippy-report.json
 
 # Python bytecode (scripts/)
 __pycache__/

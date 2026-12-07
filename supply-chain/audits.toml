@@ -19,6 +19,12 @@ criteria = "safe-to-deploy"
 version = "0.42.0"
 notes = "2026-12-05: audited crate configuration and reader/escape surface (#![forbid(unsafe_code)], build = false, no net/env/process calls; std::fs::File confined to explicit from_file constructors). Consumed with default-features = false via Reader::from_str and continuously fuzzed by fuzz_soap_parse and fuzz_soap_enumerate."
 
+[[audits.rand]]
+who = "muchiny <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "0.10.3 -> 0.10.4"
+notes = "2026-12-07: audited full crate diff (6 files, +166/-22; no unsafe added, no build.rs, no dep changes). Adds safe serde Deserialize validation for UniformDuration rejecting overflow/degenerate states (#1841) with unit tests, removes local type alias in rngs/std.rs, and clarifies fork/snapshot docs in rngs/thread.rs."
+
 [[audits.secrecy]]
 who = "muchiny <45450136+muchiny@users.noreply.github.com>"
 criteria = "safe-to-deploy"
